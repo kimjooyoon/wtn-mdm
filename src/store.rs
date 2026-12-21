@@ -33,6 +33,8 @@ impl Store {
  CREATE TRIGGER IF NOT EXISTS fleet_remove AFTER DELETE ON devices BEGIN DELETE FROM fleet_v1 WHERE pin=OLD.pin; END;
  CREATE TABLE IF NOT EXISTS invites(cn TEXT PRIMARY KEY,until INTEGER,body BLOB);
  CREATE TABLE IF NOT EXISTS nonces(actor TEXT,nonce TEXT,until INTEGER,PRIMARY KEY(actor,nonce));
+ CREATE INDEX IF NOT EXISTS nonce_expiry ON nonces(until);
+ CREATE TABLE IF NOT EXISTS admission_clock(id INTEGER PRIMARY KEY CHECK(id=1),at INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,at INTEGER,actor TEXT,op TEXT,pin TEXT,rev INTEGER,detail TEXT);
  CREATE TABLE IF NOT EXISTS pushes(pin TEXT PRIMARY KEY,ready INTEGER,tries INTEGER);")?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM scope)", [], |r| {

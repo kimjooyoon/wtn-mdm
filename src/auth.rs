@@ -23,6 +23,31 @@ fn recheck(
     Ok(t)
 }
 
+fn reserve_nonce(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &str,
+    nonce: &str,
+    t: u64,
+    until: u64,
+) -> Result<()> {
+    let (t, until) = (i64::try_from(t)?, i64::try_from(until)?);
+    ensure!(
+        tx.execute(
+            "INSERT INTO admission_clock(id,at) VALUES(1,?1)
+         ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE excluded.at>=admission_clock.at",
+            [t],
+        )? == 1,
+        "admission clock moved backwards"
+    );
+    tx.execute("DELETE FROM nonces WHERE until<=?", [t])?;
+    tx.execute(
+        "INSERT INTO nonces VALUES(?,?,?)",
+        rusqlite::params![actor, nonce, until],
+    )
+    .context("replay")?;
+    Ok(())
+}
+
 pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     if envelope["op"] == "discover" {
         return Ok(discover());
@@ -80,12 +105,7 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     let tx =
         rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
     let t = recheck(root, &snapshot, until, now)?;
-    tx.execute("DELETE FROM nonces WHERE until<=?", [t as i64])?;
-    tx.execute(
-        "INSERT INTO nonces VALUES(?,?,?)",
-        rusqlite::params![actor, nonce, until as i64],
-    )
-    .context("replay")?;
+    reserve_nonce(&tx, actor, nonce, t, until)?;
     if op != "audit" {
         store.audit(&tx, "", 0, &hash(raw.as_bytes()))?;
     }
@@ -157,5 +177,42 @@ fn admission_rechecks_policy_and_deadline_after_waiting() -> Result<()> {
     assert!(recheck(root, original, 160, || Ok(101)).is_err());
     fs::remove_file(path)?;
     assert!(recheck(root, original, 160, || Ok(101)).is_err());
+    Ok(())
+}
+
+#[test]
+fn nonce_expiry_survives_restart_and_clock_rollback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        root.join("access.json"),
+        br#"{"organization":"org","department":"eng"}"#,
+    )?;
+    let admit = |actor, nonce, t, until| -> Result<()> {
+        let mut store = Store::open(root)?;
+        let tx = store
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        reserve_nonce(&tx, actor, nonce, t, until)?;
+        tx.commit()?;
+        Ok(())
+    };
+    admit("a", "first", 100, 120)?;
+    admit("a", "second", 100, 150)?;
+    assert!(admit("a", "second", 130, 160).is_err());
+    assert!(admit("a", "first", 110, 120).is_err());
+    admit("b", "third", 120, 170)?;
+    assert_eq!(
+        Store::open(root)?.db.query_row(
+            "SELECT COUNT(*) FROM nonces WHERE nonce='first'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    let err = admit("a", "first", 119, 120).unwrap_err();
+    assert_eq!(err.to_string(), "admission clock moved backwards");
+    admit("a", "fourth", 120, 180)?;
     Ok(())
 }
