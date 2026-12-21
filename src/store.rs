@@ -14,7 +14,7 @@ impl Store {
             m.is_dir() && m.permissions().mode() & 0o077 == 0,
             "private state directory required"
         );
-        let cfg: Value = serde_json::from_slice(&fs::read(root.join("access.json"))?)?;
+        let cfg: Value = input::parse(&fs::read(root.join("access.json"))?)?;
         let org = field(&cfg, "organization")?.to_owned();
         let department = field(&cfg, "department")?.to_owned();
         let path = root.join("mdm.db");

@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory() as d:
  Path('access.json').write_text(json.dumps(dict(organization='mdm.org',department='eng',agents={'test':perms})))
  def sign(**r):
   payload=json.dumps(dict(dict(agent='test',domain='wtn-mdm/v1',organization='mdm.org',department='eng',nonce=os.urandom(16).hex(),until=int(time.time())+60),**r))
+  return sign_raw(payload)
+ def sign_raw(payload):
   Path('input').write_text(payload)
   crypto('pkeyutl -sign -inkey agent.key -rawin -in input -out sig')
   return dict(payload=payload,signature=Path('sig').read_bytes().hex())
@@ -33,6 +35,13 @@ with tempfile.TemporaryDirectory() as d:
   return execute(sign(**dict(dict(op=op,pin=pin),**params)),ok)
  execute(dict(op='observe',pin=pin),False)
  challenge=sign(op='audit')
+ ambiguous=sign_raw('{"op":"observe",'+challenge['payload'][1:])
+ assert 'duplicate JSON field' in execute(ambiguous,False)['error']
+ access=Path('access.json')
+ original=access.read_text()
+ access.write_text(original.replace('"agents": {','"agents": {"test": {},'))
+ assert 'duplicate JSON field' in execute(challenge,False)['error']
+ access.write_text(original)
  execute(challenge);execute(challenge,False)
  execute(dict(challenge,payload=challenge['payload']+' '),False)
  for invalid in [dict(organization='other'),dict(department='other'),dict(until=0),dict(until=int(time.time())+120),dict(agent='other')]:
@@ -66,6 +75,7 @@ with tempfile.TemporaryDirectory() as d:
     c.sendall(json.dumps(request).encode());c.shutdown(socket.SHUT_WR)
     return json.load(c.makefile('rb'))
   request=sign(op='observe',pin=pin)
+  assert rpc(sign_raw('{"pin":"ignored",'+request['payload'][1:]))['error']=='request_denied'
   from concurrent.futures import ThreadPoolExecutor
   with ThreadPoolExecutor(8) as pool:
    replies=list(pool.map(rpc,[request]*8))

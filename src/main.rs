@@ -12,6 +12,7 @@ use std::{
 };
 use store::{Store, state};
 mod auth;
+mod input;
 mod store;
 use uuid::Uuid;
 mod fleet;
@@ -473,7 +474,7 @@ fn run() -> Result<Value> {
             let mut b = Vec::new();
             std::io::stdin().take(MAX as u64 + 1).read_to_end(&mut b)?;
             ensure!(b.len() <= MAX, "oversized request");
-            auth::dispatch(Path::new(dir), &serde_json::from_slice(&b)?)
+            auth::dispatch(Path::new(dir), &input::parse(&b)?)
         }
         [dir, verb, addr] if verb == "serve" => transport::serve(Path::new(dir), addr, None),
         [dir, verb, addr, socket] if verb == "serve" => {

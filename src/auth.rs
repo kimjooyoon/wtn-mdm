@@ -30,10 +30,10 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     let raw = envelope["payload"]
         .as_str()
         .context("signed payload required")?;
-    let r: Value = serde_json::from_str(raw)?;
+    let r: Value = input::parse(raw.as_bytes())?;
     let actor = field(&r, "agent")?;
     let snapshot = fs::read(root.join("access.json"))?;
-    let cfg: Value = serde_json::from_slice(&snapshot)?;
+    let cfg: Value = input::parse(&snapshot)?;
     let policy = &cfg["agents"][actor];
     let key = VerifyingKey::from_bytes(&bytes(field(policy, "public_key")?)?)?;
     key.verify_strict(
@@ -130,7 +130,7 @@ pub fn listen(root: &Path, path: &Path) -> Result<()> {
                     let mut data = vec![];
                     (&conn).take(MAX as u64 + 1).read_to_end(&mut data)?;
                     ensure!(data.len() <= MAX, "oversized request");
-                    dispatch(&root, &serde_json::from_slice(&data)?)
+                    dispatch(&root, &input::parse(&data)?)
                 };
                 let response = handle().unwrap_or_else(
                     |_| json!({"error":"request_denied","_links":{"home":{"op":"discover"}}}),
