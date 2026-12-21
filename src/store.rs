@@ -60,17 +60,15 @@ impl Store {
         })
     }
     pub fn audit(&self, c: &Connection, pin: &str, rev: u64, detail: &str) -> Result<()> {
-        c.execute(
-            "INSERT INTO audit(at,actor,op,pin,rev,detail) VALUES(?,?,?,?,?,?)",
-            params![
+        c.prepare_cached("INSERT INTO audit(at,actor,op,pin,rev,detail) VALUES(?,?,?,?,?,?)")?
+            .execute(params![
                 now()? as i64,
                 self.actor,
                 self.operation,
                 pin,
                 rev as i64,
                 detail
-            ],
-        )?;
+            ])?;
         Ok(())
     }
     pub fn history(&self, r: &Value) -> Result<Value> {
@@ -109,7 +107,7 @@ impl Store {
         };
         Ok(Some(serde_json::from_slice(row.get_ref(0)?.as_blob()?)?))
     }
-    fn write(&self, c: &Connection, pin: &str, d: &Device, detail: &str) -> Result<()> {
+    pub(crate) fn write(&self, c: &Connection, pin: &str, d: &Device, detail: &str) -> Result<()> {
         ensure!(valid_pin(pin), "invalid pin");
         let raw = serde_json::to_vec(d)?;
         if d.revision == 1 {
@@ -117,10 +115,9 @@ impl Store {
                 .context("existing or revoked identity")?;
         } else {
             ensure!(
-                c.execute(
-                    "UPDATE devices SET rev=?,body=? WHERE pin=? AND rev=?",
-                    params![d.revision as i64, raw, pin, d.revision as i64 - 1]
-                )? == 1,
+                c.prepare_cached("UPDATE devices SET rev=?,body=? WHERE pin=? AND rev=?")?
+                    .execute(params![d.revision as i64, raw, pin, d.revision as i64 - 1])?
+                    == 1,
                 "revision conflict"
             );
         }
@@ -204,15 +201,7 @@ pub fn state(
         tx.commit()?;
         return Ok(json!({"phase":"enrolled","_links":{"observe":{"op":"observe","pin":pin}}}));
     }
-    let d = store.load(pin)?.context("unknown identity")?;
-    apply(store, pin, d, action)
-}
-pub fn apply(
-    store: &Store,
-    pin: &str,
-    mut d: Device,
-    action: impl FnOnce(&mut Device) -> Result<Value>,
-) -> Result<Value> {
+    let mut d = store.load(pin)?.context("unknown identity")?;
     let mut result = action(&mut d)?;
     if result["changed"] == true {
         d.revision += 1;

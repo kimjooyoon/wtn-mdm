@@ -64,11 +64,14 @@ impl Snapshot {
             "stale"
         }
     }
-    fn response(&self, t: u64, changed: bool) -> Value {
-        json!({"changed":changed,"revision":self.revision,"status":self.status(t),"phase":self.phase,"expires":self.expires,"posture_until":self.posture_until,"queued":self.queued})
-    }
 }
-fn refresh_if_stale(d: &mut Device, t: u64) -> Result<Value> {
+
+struct View {
+    snapshot: Snapshot,
+    changed: bool,
+}
+
+fn refresh_if_stale(d: &mut Device, t: u64) -> Result<View> {
     let mut snapshot = Snapshot::from(&*d);
     let changed = snapshot.status(t) == "stale";
     if changed {
@@ -77,39 +80,58 @@ fn refresh_if_stale(d: &mut Device, t: u64) -> Result<Value> {
         snapshot.pending = true;
         snapshot.queued += 1;
     }
-    Ok(snapshot.response(t, changed))
+    Ok(View { snapshot, changed })
 }
-fn read<'a>(
-    store: &Store,
-    pin: &'a str,
-    refresh: bool,
-    missing: &mut Vec<(&'a str, Snapshot)>,
-) -> Result<Value> {
-    let (snap, original, backfill) = {
-        let mut query=store.db.prepare_cached("SELECT coalesce(f.body,d.body),f.rev IS NULL FROM devices d LEFT JOIN fleet_v1 f ON f.pin=d.pin AND f.rev=d.rev WHERE d.pin=?")?;
-        let mut rows = query.query([pin])?;
-        let row = rows.next()?.context("unknown identity")?;
-        let bytes = row.get_ref(0)?.as_blob()?;
-        if row.get::<_, bool>(1)? {
-            let d = serde_json::from_slice::<Device>(bytes)?;
-            (Snapshot::from(&d), Some(d), bytes.len() >= MIN_BYTES)
-        } else {
-            (serde_json::from_slice::<Snapshot>(bytes)?, None, false)
-        }
+fn read(store: &Store, pin: &str) -> Result<(Snapshot, usize, bool)> {
+    let mut query=store.db.prepare_cached("SELECT coalesce(f.body,d.body),f.rev IS NULL,length(d.body) FROM devices d LEFT JOIN fleet_v1 f ON f.pin=d.pin AND f.rev=d.rev WHERE d.pin=?")?;
+    let mut rows = query.query([pin])?;
+    let row = rows.next()?.context("unknown identity")?;
+    let bytes = row.get_ref(0)?.as_blob()?;
+    let original = row.get::<_, bool>(1)?;
+    let snap = if original {
+        Snapshot::from(&serde_json::from_slice::<Device>(bytes)?)
+    } else {
+        serde_json::from_slice::<Snapshot>(bytes)?
     };
-    let t = now()?;
-    if refresh && snap.status(t) == "stale" {
-        let d = match original {
-            Some(d) => d,
-            None => store.load(pin)?.context("unknown identity")?,
+    Ok((
+        snap,
+        usize::try_from(row.get::<_, i64>(2)?)?,
+        original && bytes.len() >= MIN_BYTES,
+    ))
+}
+
+fn refresh_batch(
+    root: &Store,
+    pending: &[(usize, &str, usize)],
+    rows: &mut [Option<View>],
+) -> Result<()> {
+    use rusqlite::{Transaction, TransactionBehavior};
+    let mut tx = Transaction::new_unchecked(&root.db, TransactionBehavior::Immediate)?;
+    for &(index, pin, _) in pending {
+        let change = tx.savepoint()?;
+        let refresh = || -> Result<View> {
+            let mut device = root.load(pin)?.context("unknown identity")?;
+            let mut result = refresh_if_stale(&mut device, now()?)?;
+            if result.changed {
+                device.revision += 1;
+                root.write(&change, pin, &device, &device.phase)?;
+                result.snapshot.revision = device.revision;
+            }
+            Ok(result)
         };
-        return store::apply(store, pin, d, |d| refresh_if_stale(d, now()?));
+        rows[index] = match refresh() {
+            Ok(row) => {
+                change.commit()?;
+                Some(row)
+            }
+            Err(_) => {
+                change.finish()?;
+                None
+            }
+        };
     }
-    let result = snap.response(t, false);
-    if backfill {
-        missing.push((pin, snap));
-    }
-    Ok(result)
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn run(root: &Store, r: &Value, refresh: bool) -> Result<Value> {
@@ -122,51 +144,88 @@ pub fn run(root: &Store, r: &Value, refresh: bool) -> Result<Value> {
             "invalid or duplicate pin"
         );
     }
+    let mut views = Vec::with_capacity(pins.len());
+    let mut missing = Vec::new();
+    let mut pending = Vec::new();
+    let tx = root.db.unchecked_transaction()?;
+    let t = now()?;
+    for (i, p) in pins.iter().enumerate() {
+        let pin = p.as_str().unwrap();
+        views.push(read(root, pin).ok().map(|(snapshot, size, backfill)| {
+            if refresh && snapshot.status(t) == "stale" {
+                pending.push((i, pin, size));
+            } else if backfill {
+                missing.push((i, pin));
+            }
+            View {
+                snapshot,
+                changed: false,
+            }
+        }));
+    }
+    tx.commit()?;
+    if !missing.is_empty() {
+        let tx = root.db.unchecked_transaction()?;
+        for (index, pin) in missing {
+            if let Some(view) = &views[index] {
+                view.snapshot.save(&tx, pin)?;
+            }
+        }
+        tx.commit()?;
+    }
+    let mut batch = pending.as_slice();
+    while !batch.is_empty() {
+        let mut bytes = 0;
+        let count = batch
+            .iter()
+            .take(16)
+            .take_while(|(_, _, size)| {
+                bytes += size;
+                bytes <= 512 * 1024
+            })
+            .count()
+            .max(1);
+        refresh_batch(root, &batch[..count], &mut views)?;
+        batch = &batch[count..];
+    }
+    let t = now()?;
     let mut rows = Vec::with_capacity(pins.len());
     let mut stale = Vec::new();
     let mut changed = 0;
     let mut errors = 0;
-    let mut missing = vec![];
-    for p in pins {
-        let pin = p.as_str().unwrap();
-        match read(root, pin, refresh, &mut missing) {
-            Ok(v) => {
-                if v["status"] == "stale" {
+    for (p, view) in pins.iter().zip(views) {
+        match view {
+            Some(view) => {
+                let snap = view.snapshot;
+                let status = snap.status(t);
+                if status == "stale" {
                     stale.push(p);
                 }
-                if v["changed"] == true {
-                    changed += 1;
-                }
+                changed += usize::from(view.changed);
                 rows.push(json!([
-                    v["status"],
-                    v["phase"],
-                    v["revision"],
-                    v["expires"],
-                    v["posture_until"],
-                    v["queued"],
-                    v["changed"]
+                    status,
+                    snap.phase,
+                    snap.revision,
+                    snap.expires,
+                    snap.posture_until,
+                    snap.queued,
+                    view.changed
                 ]));
             }
-            Err(_) => {
+            None => {
                 errors += 1;
                 rows.push(json!(["unavailable", null, null, null, null, null, null]));
             }
         }
     }
-    if !missing.is_empty() {
-        let tx = root.db.unchecked_transaction()?;
-        for (pin, snapshot) in missing {
-            snapshot.save(&tx, pin)?;
-        }
-        tx.commit()?;
-    }
     let mut links = json!({"observe":{"op":"fleet","pins":pins}});
     if !stale.is_empty() {
         links["refresh"] = json!({"op":"refresh_posture","pins":stale});
     }
-    Ok(
-        json!({"columns":["status","phase","revision","expires","posture_until","queued","changed"],"rows":rows,"changed":changed,"errors":errors,"_links":links}),
-    )
+    let mut result = json!({"columns":["status","phase","revision","expires","posture_until","queued","changed"],"changed":changed,"errors":errors});
+    result["rows"] = Value::Array(rows);
+    result["_links"] = links;
+    Ok(result)
 }
 
 #[test]
@@ -221,18 +280,29 @@ fn refresh_bounds() -> Result<()> {
     )?;
     d.phase = "active".into();
     d.posture_until = t + 1;
-    assert_eq!(refresh_if_stale(&mut d, t)?["status"], "current");
+    assert_eq!(refresh_if_stale(&mut d, t)?.snapshot.status(t), "current");
     d.results
         .push(json!({"request":"SecurityInfo","status":"Error","at":t}));
-    assert_eq!(refresh_if_stale(&mut d, t + 899)?["status"], "cooldown");
-    assert_eq!(refresh_if_stale(&mut d, t + 900)?["changed"], true);
+    assert_eq!(
+        refresh_if_stale(&mut d, t + 899)?.snapshot.status(t + 899),
+        "cooldown"
+    );
+    assert!(refresh_if_stale(&mut d, t + 900)?.changed);
     d.queue.clear();
     for _ in 0..32 {
         d.queue
             .push(command(&d, &json!({"request":"DeviceInformation"}))?);
     }
-    assert_eq!(refresh_if_stale(&mut d, t + 901)?["status"], "full");
-    assert_eq!(refresh_if_stale(&mut d, t + 3600)?["status"], "expired");
+    assert_eq!(
+        refresh_if_stale(&mut d, t + 901)?.snapshot.status(t + 901),
+        "full"
+    );
+    assert_eq!(
+        refresh_if_stale(&mut d, t + 3600)?
+            .snapshot
+            .status(t + 3600),
+        "expired"
+    );
     assert_eq!(d.queue.len(), 32);
     Ok(())
 }
@@ -259,9 +329,9 @@ fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()>
         "INSERT INTO devices VALUES(?,1,?)",
         rusqlite::params![pin, serde_json::to_vec(&d)?],
     )?;
-    let mut missing = vec![];
-    assert_eq!(read(&a, &pin, false, &mut missing)?["status"], "cooldown");
-    assert_eq!(missing.len(), 1);
+    let (missing, _, backfill) = read(&a, &pin)?;
+    assert_eq!(missing.status(now()?), "cooldown");
+    assert!(backfill);
     b.db.execute_batch(
         "CREATE TRIGGER abort_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'fault'); END",
     )?;
@@ -270,7 +340,7 @@ fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()>
     assert_eq!(a.load(&pin)?.unwrap().phase, "active");
     b.db.execute_batch("DROP TRIGGER abort_audit")?;
     agent(&b, &revoke)?;
-    missing[0].1.save(&a.db, &pin)?;
+    missing.save(&a.db, &pin)?;
     let fleet = json!({"op":"fleet","pins":[pin]});
     let view = agent(&a, &fleet)?;
     assert_eq!(view["rows"][0][0], "inactive");
@@ -297,5 +367,69 @@ fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()>
         a.db.query_row("SELECT count(*) FROM fleet_v1", [], |r| r.get::<_, i64>(0))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn refresh_isolates_failed_audit_and_rechecks_revocation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        dir.path().join("access.json"),
+        br#"{"organization":"mdm.org","department":"eng"}"#,
+    )?;
+    let a = Store::open(dir.path())?;
+    let b = Store::open(dir.path())?;
+    let pins: Vec<_> = (0..34).map(|i| format!("{i:064x}")).collect();
+    let mut d = enrollment(
+        &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+3600}),
+    )?;
+    d.phase = "active".into();
+    for pin in &pins {
+        a.db.execute(
+            "INSERT INTO devices VALUES(?,1,?)",
+            rusqlite::params![pin, serde_json::to_vec(&d)?],
+        )?;
+    }
+    a.db.execute_batch(&format!("CREATE TRIGGER fail_one BEFORE INSERT ON audit WHEN NEW.pin='{}' BEGIN SELECT RAISE(ABORT,'fault'); END",pins[17]))?;
+    let req = json!({"op":"refresh_posture","pins":pins});
+    let result = agent(&a, &req)?;
+    assert_eq!(result["changed"], 33);
+    assert_eq!(result["errors"], 1);
+    assert_eq!(result["rows"][17][0], "unavailable");
+    assert_eq!(
+        a.db.query_row("SELECT count(*) FROM audit", [], |r| r.get::<_, i64>(0))?,
+        33
+    );
+    for (i, pin) in pins.iter().enumerate() {
+        let device = a.load(pin)?.unwrap();
+        assert_eq!(device.revision, if i == 17 { 1 } else { 2 });
+        assert_eq!(device.queue.len(), usize::from(i != 17));
+    }
+    a.db.execute_batch("DROP TRIGGER fail_one")?;
+    assert_eq!(agent(&a, &req)?["changed"], 1);
+    assert_eq!(agent(&a, &req)?["changed"], 0);
+    assert_eq!(
+        a.db.query_row(
+            "SELECT count(DISTINCT pin) FROM audit WHERE rev=2",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        34
+    );
+    let pin = &"f".repeat(64);
+    a.db.execute(
+        "INSERT INTO devices VALUES(?,1,?)",
+        rusqlite::params![pin, serde_json::to_vec(&d)?],
+    )?;
+    let (stale, size, _) = read(&a, pin)?;
+    assert_eq!(stale.status(now()?), "stale");
+    agent(&b, &json!({"op":"revoke","pin":pin}))?;
+    let mut views = [None];
+    refresh_batch(&a, &[(0, pin, size)], &mut views)?;
+    let view = views[0].as_ref().unwrap();
+    assert!(!view.changed);
+    assert_eq!(view.snapshot.status(now()?), "inactive");
+    assert!(a.load(pin)?.unwrap().queue.is_empty());
     Ok(())
 }
