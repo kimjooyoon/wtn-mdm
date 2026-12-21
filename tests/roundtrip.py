@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory() as d:
  def enroll(ok=True):
   return agent('enroll',ok,topic=topic,udid='mac',origin='https://pkg.example.org',expires=int(time.time())+300)
  enroll();enroll(False)
+ assert set(agent('observe')['_links'])=={'observe','revoke'}
  server=subprocess.Popen([exe,d,'serve','127.0.0.1:0'],stdout=subprocess.PIPE,text=True)
  try:
   port=int(json.loads(server.stdout.readline())['address'].split(':')[1])
@@ -42,7 +43,10 @@ with tempfile.TemporaryDirectory() as d:
    agent('queue',False,request=command)
   agent('queue',False,request='InstallApplication',manifest='https://other.example.org/a')
   assert not send(Status='Idle')
-  job=agent('queue',request='DeviceInformation')
+  actions=agent('observe')['_links']
+  assert 'push' not in actions and actions['InstallApplication']['required']==['manifest']
+  job=json.loads(subprocess.check_output([exe,d],input=json.dumps(actions['DeviceInformation']),text=True))
+  assert job['_links']['push']['pin']==pin
   assert not agent('queue',request='DeviceInformation')['changed']
   assert 'secret' not in json.dumps(agent('observe'))
   agent('push',False)
@@ -85,7 +89,7 @@ with tempfile.TemporaryDirectory() as d:
    probe(False)
   send(False,False,Status='Idle')
   enroll(False)
-  assert agent('observe')['phase']=='revoked'
+  assert agent('observe')['phase']=='revoked' and set(agent('observe')['_links'])=={'observe'}
   def fingerprint(name):
    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(name+'.pem').read_text())).hexdigest()
   revoked=pin
@@ -102,7 +106,7 @@ with tempfile.TemporaryDirectory() as d:
   assert agent('observe')['phase']=='active'
   agent('rotate',next_pin=nxt,expires=expiry)
   send(False,False,client='unknown',Status='Idle')
-  assert agent('observe')['phase']=='revoked'
+  assert agent('observe')['phase']=='revoked' and set(agent('observe')['_links'])=={'observe'}
   pin=nxt
   assert agent('observe')['phase']=='enrolled'
   send(False,False,client='renewed',Status='Idle')

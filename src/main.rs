@@ -393,6 +393,35 @@ fn device(root: &Path, pin: &str, check: bool, bytes: &[u8]) -> Result<String> {
     )?;
     Ok(r["xml"].as_str().unwrap().to_owned())
 }
+fn links(d: &Device, pin: &str, t: u64) -> Value {
+    let mut actions = json!({"observe":{"op":"observe","pin":pin}});
+    if d.phase == "revoked" {
+        return actions;
+    }
+    actions["revoke"] = json!({"op":"revoke","pin":pin});
+    if d.phase != "active" || d.expires <= t {
+        return actions;
+    }
+    actions["rotate"] = json!({"op":"rotate","pin":pin,"required":["next_pin","expires"]});
+    if d.queue.len() < 32 {
+        for (name, required) in [
+            ("DeviceInformation", None),
+            ("SecurityInfo", None),
+            ("InstallProfile", Some("profile")),
+            ("RemoveProfile", Some("identifier")),
+            ("InstallApplication", Some("manifest")),
+        ] {
+            actions[name] = json!({"op":"queue","request":name,"pin":pin});
+            if let Some(key) = required {
+                actions[name]["required"] = json!([key]);
+            }
+        }
+    }
+    if !d.queue.is_empty() && t.saturating_sub(d.last_push) >= 30 {
+        actions["push"] = json!({"op":"push","pin":pin});
+    }
+    actions
+}
 fn agent(root: &Path, r: &Value) -> Result<Value> {
     let op = field(r, "op")?;
     if op == "profile" {
@@ -411,8 +440,7 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
         root,
         pin,
         |d| {
-            let mut result =
-                json!({"changed":false,"_links":{"observe":{"op":"observe","pin":pin}}});
+            let mut result = json!({"changed":false});
             match op {
                 "observe" => {
                     result["phase"] = json!(d.phase);
@@ -446,7 +474,6 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
                             d.queue.push(job);
                             result["changed"] = json!(true);
                         }
-                        result["_links"]["push"] = json!({"op":"push","pin":pin});
                     } else {
                         ensure!(
                             !d.queue.is_empty() && now()?.saturating_sub(d.last_push) >= 30,
@@ -459,6 +486,7 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
                 }
                 _ => bail!("unknown action"),
             }
+            result["_links"] = links(d, pin, now()?);
             Ok(result)
         },
         (op == "enroll").then_some(r),
