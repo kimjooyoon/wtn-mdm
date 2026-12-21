@@ -131,6 +131,24 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+fn read_request(mut input: impl Read) -> Result<Value> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header[..1])?;
+    let mut data;
+    if header[0] == 0 {
+        input.read_exact(&mut header[1..])?;
+        let size = u32::from_be_bytes(header) as usize;
+        ensure!((1..=MAX).contains(&size), "invalid request size");
+        data = vec![0; size];
+        input.read_exact(&mut data)?;
+    } else {
+        data = vec![header[0]];
+        input.take(MAX as u64).read_to_end(&mut data)?;
+        ensure!(data.len() <= MAX, "oversized request");
+    }
+    Ok(input::parse(&data)?)
+}
+
 pub fn listen(root: &Path, path: &Path) -> Result<()> {
     use std::os::unix::net::UnixListener;
     let server = UnixListener::bind(path)?;
@@ -147,10 +165,7 @@ pub fn listen(root: &Path, path: &Path) -> Result<()> {
                     let timeout = Some(std::time::Duration::from_secs(5));
                     conn.set_read_timeout(timeout)?;
                     conn.set_write_timeout(timeout)?;
-                    let mut data = vec![];
-                    (&conn).take(MAX as u64 + 1).read_to_end(&mut data)?;
-                    ensure!(data.len() <= MAX, "oversized request");
-                    dispatch(&root, &input::parse(&data)?)
+                    dispatch(&root, &read_request(&conn)?)
                 };
                 let response = handle().unwrap_or_else(
                     |_| json!({"error":"request_denied","_links":{"home":{"op":"discover"}}}),
@@ -215,4 +230,28 @@ fn nonce_expiry_survives_restart_and_clock_rollback() -> Result<()> {
     assert_eq!(err.to_string(), "admission clock moved backwards");
     admit("a", "fourth", 120, 180)?;
     Ok(())
+}
+
+#[test]
+fn bounded_agent_frames_preserve_strict_json_and_legacy_requests() {
+    let frame = |bytes: &[u8]| [(bytes.len() as u32).to_be_bytes().as_slice(), bytes].concat();
+    let mut body = br#"{"op":"discover"}"#.to_vec();
+    body.resize(MAX, b' ');
+    for data in [frame(&body), body.clone()] {
+        assert_eq!(
+            read_request(data.as_slice()).unwrap(),
+            json!({"op":"discover"})
+        );
+    }
+    body.push(b' ');
+    for bad in [
+        frame(&body),
+        body,
+        frame(br#"{"op":"x","op":"y"}"#),
+        frame(b""),
+        vec![0, 0],
+        vec![0, 0, 0, 5, b'{', b'}'],
+    ] {
+        assert!(read_request(bad.as_slice()).is_err());
+    }
 }

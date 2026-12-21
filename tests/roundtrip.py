@@ -68,12 +68,19 @@ with tempfile.TemporaryDirectory() as d:
  server=subprocess.Popen([exe,d,'serve','127.0.0.1:0','agent.sock'],stdout=subprocess.PIPE,text=True)
  try:
   port=int(json.loads(server.stdout.readline())['address'].split(':')[1])
-  def rpc(request):
+  def rpc(request,legacy=False):
    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
     c.settimeout(5)
     c.connect('agent.sock')
-    c.sendall(json.dumps(request).encode());c.shutdown(socket.SHUT_WR)
+    data=json.dumps(request).encode()
+    if legacy:
+     c.sendall(data);c.shutdown(socket.SHUT_WR)
+    else:
+     c.sendall(len(data).to_bytes(4,'big')+data)
     return json.load(c.makefile('rb'))
+  auth=rpc(dict(op='discover'),legacy=True)['auth']
+  assert auth['preferred_socket']['max_bytes']==1048576
+  assert rpc(dict(op='discover'))['auth']==auth
   request=sign(op='observe',pin=pin)
   assert rpc(sign_raw('{"pin":"ignored",'+request['payload'][1:]))['error']=='request_denied'
   from concurrent.futures import ThreadPoolExecutor

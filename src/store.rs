@@ -17,13 +17,14 @@ impl Store {
         let cfg: Value = input::parse(&fs::read(root.join("access.json"))?)?;
         let org = field(&cfg, "organization")?.to_owned();
         let department = field(&cfg, "department")?.to_owned();
-        let path = root.join("mdm.db");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        let db = Connection::open(path)?;
+        let path = root.canonicalize()?.join("mdm.db");
+        let db = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        if fs::symlink_metadata(&path)?.permissions().mode() & 0o777 != 0o600 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS scope(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT,dept TEXT);
@@ -219,4 +220,30 @@ pub fn state(
     }
     result["revision"] = json!(d.revision);
     Ok(result)
+}
+
+#[test]
+fn database_permissions_and_symlink_rejection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        root.join("access.json"),
+        br#"{"organization":"org","department":"eng"}"#,
+    )?;
+    let path = root.join("mdm.db");
+    let other = root.join("other");
+    fs::write(&other, b"unrelated")?;
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o640))?;
+    std::os::unix::fs::symlink(&other, &path)?;
+    assert!(Store::open(root).is_err());
+    assert_eq!(fs::metadata(&other)?.permissions().mode() & 0o777, 0o640);
+    assert_eq!(fs::read(&other)?, b"unrelated");
+    fs::remove_file(&path)?;
+    drop(Store::open(root)?);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    drop(Store::open(root)?);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
 }
