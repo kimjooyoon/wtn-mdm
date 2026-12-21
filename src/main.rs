@@ -1,0 +1,486 @@
+use anyhow::{Context, Result, bail, ensure};
+use plist::{Dictionary, Value as Plist, plist};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+mod profile;
+mod transport;
+const MAX: usize = 1024 * 1024;
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+fn hash(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+        .context("missing field")
+}
+fn text<'a>(v: &'a Dictionary, k: &str) -> Result<&'a str> {
+    v.get(k)
+        .and_then(Plist::as_string)
+        .context("missing plist field")
+}
+fn xml(p: &Plist) -> Result<String> {
+    let mut data = vec![];
+    p.to_writer_xml(&mut data)?;
+    Ok(String::from_utf8(data)?)
+}
+fn valid_pin(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+fn https(s: &str) -> Result<url::Url> {
+    let u = url::Url::parse(s)?;
+    ensure!(
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host().is_some()
+            && u.fragment().is_none(),
+        "HTTPS required"
+    );
+    Ok(u)
+}
+#[derive(Deserialize, Serialize)]
+struct Job {
+    uuid: String,
+    request: String,
+    key: String,
+    body: String,
+    attempts: u8,
+    sent: bool,
+}
+#[derive(Deserialize, Serialize)]
+struct Device {
+    udid: String,
+    topic: String,
+    origin: String,
+    expires: u64,
+    phase: String,
+    token: String,
+    magic: String,
+    queue: Vec<Job>,
+    results: Vec<Value>,
+    revision: u64,
+    last_push: u64,
+    posture_until: u64,
+}
+fn save(path: &Path, d: &Device) -> Result<()> {
+    let root = path.parent().unwrap();
+    let mut f = NamedTempFile::new_in(root)?;
+    serde_json::to_writer(&mut f, d)?;
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+fn enrollment(r: &Value) -> Result<Device> {
+    let topic = field(r, "topic")?;
+    ensure!(
+        topic.starts_with("com.apple.mgmt.")
+            && topic
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
+        "invalid topic"
+    );
+    let expires = r["expires"].as_u64().context("missing lease")?;
+    ensure!(expires > now()?, "expired");
+    Ok(Device {
+        udid: field(r, "udid")?.into(),
+        topic: topic.into(),
+        origin: https(field(r, "origin")?)?.origin().ascii_serialization(),
+        expires,
+        phase: "enrolled".into(),
+        token: String::new(),
+        magic: String::new(),
+        queue: vec![],
+        results: vec![],
+        revision: 1,
+        last_push: 0,
+        posture_until: 0,
+    })
+}
+fn command(d: &Device, r: &Value) -> Result<Job> {
+    let request = field(r, "request")?;
+    let mut body = plist!({"RequestType":request});
+    let fields = body.as_dictionary_mut().unwrap();
+    match request {
+        "DeviceInformation" => {
+            fields.insert(
+                "Queries".into(),
+                plist!([
+                    "UDID",
+                    "OSVersion",
+                    "ModelName",
+                    "SerialNumber",
+                    "BuildVersion"
+                ]),
+            );
+        }
+        "SecurityInfo" => {}
+        "InstallProfile" => {
+            let raw = field_profile(r)?;
+            let profile = Plist::from_reader_xml(raw.as_bytes())?;
+            let p = profile.as_dictionary().context("profile")?;
+            ensure!(
+                text(p, "PayloadType")? == "Configuration"
+                    && text(p, "PayloadIdentifier")?.starts_with("io.wtn."),
+                "profile scope"
+            );
+            let list = p
+                .get("PayloadContent")
+                .and_then(Plist::as_array)
+                .context("content")?;
+            ensure!(
+                !list.is_empty()
+                    && list.iter().all(|v| v
+                        .as_dictionary()
+                        .and_then(|x| text(x, "PayloadType").ok())
+                        .is_some_and(|s| matches!(
+                            s,
+                            "com.apple.vpn.managed"
+                                | "com.apple.ManagedClient.preferences"
+                                | "com.apple.security.scep"
+                                | "com.apple.security.pkcs1"
+                        ))),
+                "unsupported payload"
+            );
+            fields.insert("Payload".into(), Plist::Data(raw.as_bytes().to_vec()));
+        }
+        "RemoveProfile" => {
+            let name = field(r, "identifier")?;
+            ensure!(name.starts_with("io.wtn."), "profile scope");
+            fields.insert("Identifier".into(), name.into());
+        }
+        "InstallApplication" => {
+            let url = field(r, "manifest")?;
+            ensure!(
+                https(url)?.origin().ascii_serialization() == d.origin,
+                "unapproved origin"
+            );
+            fields.insert("ManifestURL".into(), url.into());
+        }
+        _ => bail!("unavailable command"),
+    }
+    let key = hash(xml(&body)?.as_bytes());
+    let uuid = id();
+    let body = xml(&plist!({"CommandUUID":uuid.clone(),"Command":body}))?;
+    Ok(Job {
+        uuid,
+        request: request.into(),
+        key,
+        body,
+        attempts: 0,
+        sent: false,
+    })
+}
+fn field_profile(r: &Value) -> Result<&str> {
+    r["profile"]
+        .as_str()
+        .filter(|s| s.len() <= 131072)
+        .context("profile XML required")
+}
+impl Device {
+    fn close(&mut self) {
+        self.phase = "revoked".into();
+        self.posture_until = 0;
+        self.token.clear();
+        self.magic.clear();
+        self.queue.clear();
+    }
+    fn checkin(&mut self, p: &Dictionary) -> Result<()> {
+        ensure!(text(p, "Topic")? == self.topic, "wrong topic");
+        match text(p, "MessageType")? {
+            "Authenticate" if self.phase == "enrolled" || self.phase == "authenticated" => {
+                self.phase = "authenticated".into()
+            }
+            "TokenUpdate" if self.phase == "authenticated" || self.phase == "active" => {
+                let token = p
+                    .get("Token")
+                    .and_then(Plist::as_data)
+                    .filter(|b| (1..=256).contains(&b.len()))
+                    .context("token")?;
+                let magic = text(p, "PushMagic")?;
+                ensure!(!magic.is_empty() && magic.len() <= 512, "invalid magic");
+                self.token = token.iter().map(|b| format!("{b:02x}")).collect();
+                self.magic = magic.into();
+                self.phase = "active".into();
+            }
+            "CheckOut" => self.close(),
+            _ => bail!("invalid transition"),
+        }
+        Ok(())
+    }
+    fn next(&mut self, p: &Dictionary) -> Result<String> {
+        ensure!(self.phase == "active", "not active");
+        let status = text(p, "Status")?;
+        if status != "Idle" {
+            let uuid = text(p, "CommandUUID")?;
+            if self.results.iter().any(|r| r["uuid"] == uuid) {
+                return Ok(String::new());
+            }
+            ensure!(
+                self.queue.first().is_some_and(|j| j.uuid == uuid && j.sent),
+                "unexpected receipt"
+            );
+            if status == "NotNow" {
+                self.queue[0].sent = false;
+                return Ok(String::new());
+            }
+            ensure!(
+                matches!(status, "Acknowledged" | "Error" | "CommandFormatError"),
+                "invalid status"
+            );
+            let j = self.queue.remove(0);
+            if j.request == "SecurityInfo" {
+                self.posture_until = if status == "Acknowledged"
+                    && p.get("SecurityInfo")
+                        .and_then(Plist::as_dictionary)
+                        .and_then(|v| v.get("FDE_Enabled"))
+                        .and_then(Plist::as_boolean)
+                        == Some(true)
+                {
+                    (now()? + 900).min(self.expires)
+                } else {
+                    0
+                };
+            }
+            let mut result =
+                json!({"uuid":uuid,"request":j.request,"status":status,"key":j.key,"at":now()?});
+            if status == "Acknowledged" {
+                let k = match j.request.as_str() {
+                    "DeviceInformation" => Some("QueryResponses"),
+                    "SecurityInfo" => Some("SecurityInfo"),
+                    _ => None,
+                };
+                if let Some(k) = k {
+                    let data = xml(p.get(k).context("missing result")?)?;
+                    ensure!(data.len() <= 65536, "oversized result");
+                    result["plist"] = json!(data);
+                }
+            }
+            self.results.push(result);
+            if self.results.len() > 64 {
+                self.results.remove(0);
+            }
+        }
+        let Some(job) = self.queue.first_mut() else {
+            return Ok(String::new());
+        };
+        if job.attempts >= 5 {
+            let job = self.queue.remove(0);
+            if job.request == "SecurityInfo" {
+                self.posture_until = 0;
+            }
+            self.results.push(json!({"uuid":job.uuid,"request":job.request,"key":job.key,"status":"RetryExhausted","at":now()?}));
+            if self.results.len() > 64 {
+                self.results.remove(0);
+            }
+            return Ok(String::new());
+        }
+        job.attempts += 1;
+        job.sent = true;
+        Ok(job.body.clone())
+    }
+}
+fn state(
+    root: &Path,
+    pin: &str,
+    action: impl FnOnce(&mut Device) -> Result<Value>,
+    create: Option<&Value>,
+) -> Result<Value> {
+    ensure!(valid_pin(pin), "certificate SHA256 required");
+    let m = fs::symlink_metadata(root)?;
+    ensure!(
+        m.is_dir() && m.permissions().mode() & 0o077 == 0,
+        "private state directory required"
+    );
+    let lock = fs::File::open(root)?;
+    lock.lock()?;
+    let path = root.join(pin);
+    if let Some(r) = create {
+        ensure!(!path.try_exists()?, "existing or revoked identity");
+        save(&path, &enrollment(r)?)?;
+        return Ok(json!({"phase":"enrolled","_links":{"observe":{"op":"observe","pin":pin}}}));
+    }
+    let mut d: Device = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut result = action(&mut d)?;
+    if result["changed"] == true {
+        d.revision += 1;
+        save(&path, &d)?;
+    }
+    result["revision"] = json!(d.revision);
+    Ok(result)
+}
+fn device(root: &Path, pin: &str, check: bool, bytes: &[u8]) -> Result<String> {
+    ensure!(bytes.len() <= MAX, "oversized");
+    let body = Plist::from_reader(std::io::Cursor::new(bytes))?;
+    let p = body.as_dictionary().context("plist expected")?;
+    let r = state(
+        root,
+        pin,
+        |d| {
+            ensure!(
+                d.udid == text(p, "UDID")? && d.phase != "revoked" && d.expires > now()?,
+                "device denied"
+            );
+            let before = (
+                d.phase.clone(),
+                d.token.clone(),
+                d.magic.clone(),
+                d.queue
+                    .first()
+                    .map(|j| (j.uuid.clone(), j.sent, j.attempts)),
+            );
+            let xml = if check {
+                d.checkin(p)?;
+                String::new()
+            } else {
+                d.next(p)?
+            };
+            let after = (
+                d.phase.clone(),
+                d.token.clone(),
+                d.magic.clone(),
+                d.queue
+                    .first()
+                    .map(|j| (j.uuid.clone(), j.sent, j.attempts)),
+            );
+            Ok(json!({"changed":before!=after,"xml":xml}))
+        },
+        None,
+    )?;
+    Ok(r["xml"].as_str().unwrap().to_owned())
+}
+fn agent(root: &Path, r: &Value) -> Result<Value> {
+    let op = field(r, "op")?;
+    if op == "profile" {
+        return profile::generate(r);
+    }
+    if op == "discover" {
+        return Ok(
+            json!({"_links":{"profile":{"op":"profile","required":["topic","origin","scep","challenge"]},"enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},"observe":{"op":"observe","required":["pin"]},"queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},"push":{"op":"push"},"revoke":{"op":"revoke"}},"max_attempts":5,"max_queue":32}),
+        );
+    }
+    let pin = field(r, "pin")?;
+    state(
+        root,
+        pin,
+        |d| {
+            let mut result =
+                json!({"changed":false,"_links":{"observe":{"op":"observe","pin":pin}}});
+            match op {
+                "observe" => {
+                    result["phase"] = json!(d.phase);
+                    result["posture_until"] = json!(d.posture_until);
+                    result["expires"] = json!(d.expires);
+                    result["results"] = json!(d.results);
+                    result["queue"] = json!(
+                        d.queue
+                            .iter()
+                            .map(
+                                |j| json!({"request":j.request,"uuid":j.uuid,"attempts":j.attempts})
+                            )
+                            .collect::<Vec<_>>()
+                    );
+                }
+                "revoke" => {
+                    if d.phase != "revoked" {
+                        d.close();
+                        result["changed"] = json!(true);
+                    }
+                }
+                "queue" | "push" => {
+                    ensure!(d.phase == "active" && d.expires > now()?, "device denied");
+                    if op == "queue" {
+                        let job = command(d, r)?;
+                        if let Some(old) = d.queue.iter().find(|j| j.key == job.key) {
+                            result["uuid"] = json!(old.uuid);
+                        } else {
+                            ensure!(d.queue.len() < 32, "queue full");
+                            result["uuid"] = json!(job.uuid);
+                            d.queue.push(job);
+                            result["changed"] = json!(true);
+                        }
+                        result["_links"]["push"] = json!({"op":"push","pin":pin});
+                    } else {
+                        ensure!(
+                            !d.queue.is_empty() && now()?.saturating_sub(d.last_push) >= 30,
+                            "no work or throttled"
+                        );
+                        transport::push(root, d)?;
+                        d.last_push = now()?;
+                        result["changed"] = json!(true);
+                    }
+                }
+                _ => bail!("unknown action"),
+            }
+            Ok(result)
+        },
+        (op == "enroll").then_some(r),
+    )
+}
+fn run() -> Result<Value> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => agent(Path::new("."), &json!({"op":"discover"})),
+        [dir] => {
+            let mut b = Vec::new();
+            std::io::stdin().take(MAX as u64 + 1).read_to_end(&mut b)?;
+            ensure!(b.len() <= MAX, "oversized request");
+            agent(Path::new(dir), &serde_json::from_slice(&b)?)
+        }
+        [dir, verb, addr] if verb == "serve" => transport::serve(Path::new(dir), addr),
+        _ => bail!("wtn-mdm [STATE [serve BIND]]"),
+    }
+}
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(v) => {
+            println!("{v}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json!({"error":e.to_string(),"_links":{"home":{"argv":["wtn-mdm"]}}})
+            );
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[test]
+fn retries_stop_and_do_not_stall() -> Result<()> {
+    let mut d = enrollment(
+        &json!({"topic":"com.apple.mgmt.test","udid":"test","origin":"https://example.org","expires":now()?+60}),
+    )?;
+    d.phase = "active".into();
+    for request in ["DeviceInformation", "SecurityInfo"] {
+        d.queue.push(command(&d, &json!({"request":request}))?);
+    }
+    let idle = plist!({"Status":"Idle"});
+    let idle = idle.as_dictionary().unwrap();
+    for _ in 0..5 {
+        assert!(!d.next(idle)?.is_empty());
+    }
+    assert!(d.next(idle)?.is_empty());
+    assert_eq!(d.results[0]["status"], "RetryExhausted");
+    assert!(d.next(idle)?.contains("SecurityInfo"));
+    Ok(())
+}
