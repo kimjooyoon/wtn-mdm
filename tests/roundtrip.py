@@ -6,9 +6,9 @@ with tempfile.TemporaryDirectory() as d:
  os.chmod('.',0o700)
  def crypto(args):
   subprocess.run(['openssl',*args.split()],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
- crypto('req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE')
- for name in ('server','device','unknown'):
-  Path('ext').write_text('basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage='+('serverAuth' if name=='server' else 'clientAuth')+'\n')
+ crypto('req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash')
+ for name in ('server','device','unknown','renewed'):
+  Path('ext').write_text('authorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\nbasicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage='+('serverAuth' if name=='server' else 'clientAuth')+'\n')
   crypto(f'req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={name}')
   crypto(f'x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out {name}.pem -days 1 -extfile ext')
  pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path('device.pem').read_text())).hexdigest()
@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory() as d:
   port=int(json.loads(server.stdout.readline())['address'].split(':')[1])
   def send(check=False,ok=True,client='device',udid='mac',**fields):
    ctx=ssl.create_default_context(cafile='ca.pem')
+   ctx.verify_flags |= ssl.VERIFY_X509_STRICT
    ctx.load_cert_chain(client+'.pem',client+'.key')
    c=http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=5)
    c.request('PUT','/checkin' if check else '/mdm',plistlib.dumps(dict(UDID=udid,**fields)))
@@ -85,6 +86,30 @@ with tempfile.TemporaryDirectory() as d:
   send(False,False,Status='Idle')
   enroll(False)
   assert agent('observe')['phase']=='revoked'
-  print(json.dumps(dict(mtls=True,commands=5,revoked=True,apns_live=False,physical_mac=False)))
+  def fingerprint(name):
+   return hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(name+'.pem').read_text())).hexdigest()
+  revoked=pin
+  pin=fingerprint('unknown')
+  enroll()
+  send(True,client='unknown',**auth)
+  send(True,client='unknown',MessageType='TokenUpdate',Topic=topic,Token=b'678',PushMagic='secret')
+  agent('queue',request='DeviceInformation')
+  expiry=int(time.time())+300
+  for invalid in (pin,revoked,'../other'):
+   agent('rotate',False,next_pin=invalid,expires=expiry)
+  nxt=fingerprint('renewed')
+  agent('rotate',False,next_pin=nxt,expires=0)
+  assert agent('observe')['phase']=='active'
+  agent('rotate',next_pin=nxt,expires=expiry)
+  send(False,False,client='unknown',Status='Idle')
+  assert agent('observe')['phase']=='revoked'
+  pin=nxt
+  assert agent('observe')['phase']=='enrolled'
+  send(False,False,client='renewed',Status='Idle')
+  send(True,client='renewed',**auth)
+  send(True,client='renewed',MessageType='TokenUpdate',Topic=topic,Token=b'987',PushMagic='fresh')
+  assert not send(client='renewed',Status='Idle')
+  assert agent('observe')['posture_until']==0
+  print(json.dumps(dict(mtls=True,rotation=True,commands=5,revoked=True,apns_live=False,physical_mac=False)))
  finally:
   server.terminate();server.wait(timeout=5)

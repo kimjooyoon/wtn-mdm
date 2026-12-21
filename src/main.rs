@@ -298,12 +298,7 @@ impl Device {
         Ok(job.body.clone())
     }
 }
-fn state(
-    root: &Path,
-    pin: &str,
-    action: impl FnOnce(&mut Device) -> Result<Value>,
-    create: Option<&Value>,
-) -> Result<Value> {
+fn lock_root(root: &Path, pin: &str) -> Result<fs::File> {
     ensure!(valid_pin(pin), "certificate SHA256 required");
     let m = fs::symlink_metadata(root)?;
     ensure!(
@@ -312,6 +307,37 @@ fn state(
     );
     let lock = fs::File::open(root)?;
     lock.lock()?;
+    Ok(lock)
+}
+fn rotate(root: &Path, pin: &str, r: &Value) -> Result<Value> {
+    let _lock = lock_root(root, pin)?;
+    let next = field(r, "next_pin")?;
+    ensure!(
+        valid_pin(next) && !root.join(next).try_exists()?,
+        "fresh certificate required"
+    );
+    let path = root.join(pin);
+    let mut old: Device = serde_json::from_slice(&fs::read(&path)?)?;
+    ensure!(
+        old.phase == "active" && old.expires > now()?,
+        "inactive identity"
+    );
+    let new = enrollment(
+        &json!({"udid":old.udid,"topic":old.topic,"origin":old.origin,"expires":r["expires"]}),
+    )?;
+    old.close();
+    old.revision += 1;
+    save(&path, &old)?;
+    save(&root.join(next), &new)?;
+    Ok(json!({"changed":true,"phase":new.phase,"_links":{"observe":{"op":"observe","pin":next}}}))
+}
+fn state(
+    root: &Path,
+    pin: &str,
+    action: impl FnOnce(&mut Device) -> Result<Value>,
+    create: Option<&Value>,
+) -> Result<Value> {
+    let _lock = lock_root(root, pin)?;
     let path = root.join(pin);
     if let Some(r) = create {
         ensure!(!path.try_exists()?, "existing or revoked identity");
@@ -374,10 +400,13 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
     }
     if op == "discover" {
         return Ok(
-            json!({"_links":{"profile":{"op":"profile","required":["topic","origin","scep","challenge"]},"enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},"observe":{"op":"observe","required":["pin"]},"queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},"push":{"op":"push"},"revoke":{"op":"revoke"}},"max_attempts":5,"max_queue":32}),
+            json!({"_links":{"profile":{"op":"profile","required":["topic","origin","scep","challenge"]},"enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},"observe":{"op":"observe","required":["pin"]},"queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},"push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},"max_attempts":5,"max_queue":32}),
         );
     }
     let pin = field(r, "pin")?;
+    if op == "rotate" {
+        return rotate(root, pin, r);
+    }
     state(
         root,
         pin,
