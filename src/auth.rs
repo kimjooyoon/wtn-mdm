@@ -8,6 +8,21 @@ fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     }
     Ok(b)
 }
+fn recheck(
+    root: &Path,
+    snapshot: &[u8],
+    until: u64,
+    clock: impl FnOnce() -> Result<u64>,
+) -> Result<u64> {
+    ensure!(
+        fs::read(root.join("access.json"))? == snapshot,
+        "policy changed"
+    );
+    let t = clock()?;
+    ensure!(until > t && until - t <= 60, "denied");
+    Ok(t)
+}
+
 pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     if envelope["op"] == "discover" {
         return Ok(discover());
@@ -17,7 +32,8 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
         .context("signed payload required")?;
     let r: Value = serde_json::from_str(raw)?;
     let actor = field(&r, "agent")?;
-    let cfg: Value = serde_json::from_slice(&fs::read(root.join("access.json"))?)?;
+    let snapshot = fs::read(root.join("access.json"))?;
+    let cfg: Value = serde_json::from_slice(&snapshot)?;
     let policy = &cfg["agents"][actor];
     let key = VerifyingKey::from_bytes(&bytes(field(policy, "public_key")?)?)?;
     key.verify_strict(
@@ -61,7 +77,9 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     }
     store.actor = format!("agent:{actor}");
     store.operation = op.into();
-    let tx = store.db.unchecked_transaction()?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
+    let t = recheck(root, &snapshot, until, now)?;
     tx.execute("DELETE FROM nonces WHERE until<=?", [t as i64])?;
     tx.execute(
         "INSERT INTO nonces VALUES(?,?,?)",
@@ -121,5 +139,23 @@ pub fn listen(root: &Path, path: &Path) -> Result<()> {
             });
         }
     });
+    Ok(())
+}
+
+#[test]
+fn admission_rechecks_policy_and_deadline_after_waiting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("access.json");
+    let original = br#"{"agents":{"a":{"operations":["audit"]}}}"#;
+    fs::write(&path, original)?;
+    assert_eq!(recheck(root, original, 160, || Ok(100))?, 100);
+    for t in [99, 160, 161] {
+        assert!(recheck(root, original, 160, || Ok(t)).is_err());
+    }
+    fs::write(&path, br#"{"agents":{}}"#)?;
+    assert!(recheck(root, original, 160, || Ok(101)).is_err());
+    fs::remove_file(path)?;
+    assert!(recheck(root, original, 160, || Ok(101)).is_err());
     Ok(())
 }

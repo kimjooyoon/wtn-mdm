@@ -37,6 +37,20 @@ with tempfile.TemporaryDirectory() as d:
  execute(dict(challenge,payload=challenge['payload']+' '),False)
  for invalid in [dict(organization='other'),dict(department='other'),dict(until=0),dict(until=int(time.time())+120),dict(agent='other')]:
   agent('audit',False,**invalid)
+ with sqlite3.connect('mdm.db') as db:
+  db.execute('BEGIN IMMEDIATE')
+  deadline=int(time.time())+2
+  pending=sign(op='audit',until=deadline)
+  with subprocess.Popen([exe,d],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
+   child.stdin.write(json.dumps(pending))
+   child.stdin.close()
+   time.sleep(max(0,deadline-time.time()+0.05))
+   assert child.poll() is None
+   db.commit()
+   assert child.wait(timeout=5)==1
+   nonce=json.loads(pending['payload'])['nonce']
+   assert db.execute('SELECT count(*) FROM nonces WHERE nonce=?',(nonce,)).fetchone()==(0,)
+ db.close()
  topic='com.apple.mgmt.External.test'
  def enroll(ok=True):
   return agent('enroll',ok,topic=topic,udid='mac',origin='https://pkg.example.org',expires=int(time.time())+300)
