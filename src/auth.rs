@@ -1,5 +1,8 @@
 use super::*;
 use ed25519_dalek::{Signature, VerifyingKey};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     ensure!(s.len() == N * 2 && s.is_ascii(), "invalid hex");
     let mut b = [0; N];
@@ -48,11 +51,17 @@ fn reserve_nonce(
     Ok(())
 }
 
-pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
-    dispatch_one(root, envelope, &mut None)
+#[derive(Default)]
+struct Session {
+    store: Option<Store>,
+    policy: Option<(Vec<u8>, Value)>,
 }
 
-fn dispatch_one(root: &Path, envelope: &Value, slot: &mut Option<Store>) -> Result<Value> {
+pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
+    dispatch_one(root, envelope, &mut Session::default())
+}
+
+fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<Value> {
     if envelope["op"] == "discover" {
         return Ok(discover());
     }
@@ -62,7 +71,20 @@ fn dispatch_one(root: &Path, envelope: &Value, slot: &mut Option<Store>) -> Resu
     let r: Value = input::parse(raw.as_bytes())?;
     let actor = field(&r, "agent")?;
     let snapshot = fs::read(root.join("access.json"))?;
-    let cfg: Value = input::parse(&snapshot)?;
+    let temporary;
+    let (snapshot, cfg) = match &session.policy {
+        Some(pair) if pair.0 == snapshot => pair,
+        _ => {
+            let parsed = input::parse(&snapshot)?;
+            if snapshot.len() <= MAX {
+                session.policy.insert((snapshot, parsed))
+            } else {
+                session.policy = None;
+                temporary = (snapshot, parsed);
+                &temporary
+            }
+        }
+    };
     let policy = &cfg["agents"][actor];
     let key = VerifyingKey::from_bytes(&bytes(field(policy, "public_key")?)?)?;
     key.verify_strict(
@@ -73,9 +95,11 @@ fn dispatch_one(root: &Path, envelope: &Value, slot: &mut Option<Store>) -> Resu
     let nonce = field(&r, "nonce")?;
     let t = now()?;
     let until = r["until"].as_u64().context("expiration required")?;
-    let store = match slot {
+    let store = match &mut session.store {
         Some(store) => store,
-        None => slot.insert(Store::open(root)?),
+        None => session
+            .store
+            .insert(Store::open_agent(root, snapshot, cfg)?),
     };
     ensure!(
         r["domain"] == "wtn-mdm/v1"
@@ -111,8 +135,12 @@ fn dispatch_one(root: &Path, envelope: &Value, slot: &mut Option<Store>) -> Resu
     store.operation = op.into();
     let tx =
         rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
-    store.revalidate(root)?;
-    let t = recheck(root, &snapshot, until, now)?;
+    if let Err(e) = store.revalidate(root) {
+        drop(tx);
+        session.store = None;
+        return Err(e);
+    }
+    let t = recheck(root, snapshot, until, now)?;
     reserve_nonce(&tx, actor, nonce, t, until)?;
     if op != "audit" {
         store.audit(&tx, "", 0, &hash(raw.as_bytes()))?;
@@ -179,7 +207,12 @@ fn denied() -> Value {
     json!({"error":"request_denied","_links":{"home":{"op":"discover"}}})
 }
 
-fn serve_requests(root: &Path, mut input: impl Read, output: impl Write) -> Result<()> {
+fn serve_requests(
+    root: &Path,
+    session: &mut Session,
+    mut input: impl Read,
+    output: impl Write,
+) -> Result<()> {
     let mut output = std::io::BufWriter::new(output);
     let mut first = [0];
     input.read_exact(&mut first)?;
@@ -188,7 +221,7 @@ fn serve_requests(root: &Path, mut input: impl Read, output: impl Write) -> Resu
         writeln!(
             output,
             "{}",
-            dispatch(root, &request).unwrap_or_else(|_| denied())
+            dispatch_one(root, &request, session).unwrap_or_else(|_| denied())
         )?;
         output.flush()?;
         return Ok(());
@@ -198,11 +231,10 @@ fn serve_requests(root: &Path, mut input: impl Read, output: impl Write) -> Resu
     ensure!((1..=BATCH).contains(&count[0]), "invalid batch size");
     let mut remaining = BUDGET;
     let mut data = Vec::new();
-    let mut slot = None;
     let mut queued = Vec::new();
     let mut respond = |body: &[u8]| -> Result<()> {
         let response = match input::parse(body) {
-            Ok(request) => dispatch_one(root, &request, &mut slot).unwrap_or_else(|_| denied()),
+            Ok(request) => dispatch_one(root, &request, session).unwrap_or_else(|_| denied()),
             Err(_) => denied(),
         };
         writeln!(output, "{response}")?;
@@ -223,26 +255,47 @@ fn serve_requests(root: &Path, mut input: impl Read, output: impl Write) -> Resu
     Ok(())
 }
 
+fn handle(root: &Path, session: &mut Session, mut conn: UnixStream) {
+    let timeout = Some(Duration::from_secs(5));
+    if conn.set_read_timeout(timeout).is_ok()
+        && conn.set_write_timeout(timeout).is_ok()
+        && serve_requests(root, session, &conn, &conn).is_err()
+    {
+        let _ = writeln!(conn, "{}", denied());
+    }
+    if let Some(store) = &mut session.store {
+        store.actor.clear();
+        store.operation.clear();
+    }
+}
+
 pub fn listen(root: &Path, path: &Path) -> Result<()> {
-    use std::os::unix::net::UnixListener;
     let server = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-    let base = std::sync::Arc::new(root.to_owned());
+    let (idle, receiver) = mpsc::sync_channel(0);
+    let primary = root.to_owned();
     std::thread::spawn(move || {
-        for mut conn in server.incoming().flatten() {
-            if std::sync::Arc::strong_count(&base) > 16 {
-                continue;
+        while let Ok(conn) = receiver.recv() {
+            let mut session = Session::default();
+            handle(&primary, &mut session, conn);
+            while let Ok(conn) = receiver.recv_timeout(Duration::from_secs(5)) {
+                handle(&primary, &mut session, conn);
             }
-            let root = base.clone();
-            std::thread::spawn(move || {
-                let timeout = Some(std::time::Duration::from_secs(5));
-                if conn.set_read_timeout(timeout).is_ok()
-                    && conn.set_write_timeout(timeout).is_ok()
-                    && serve_requests(&root, &conn, &conn).is_err()
-                {
-                    let _ = writeln!(conn, "{}", denied());
+        }
+    });
+    let base = Arc::new(root.to_owned());
+    std::thread::spawn(move || {
+        for conn in server.incoming().flatten() {
+            let conn = match idle.try_send(conn) {
+                Ok(()) => continue,
+                Err(mpsc::TrySendError::Full(conn) | mpsc::TrySendError::Disconnected(conn)) => {
+                    conn
                 }
-            });
+            };
+            if Arc::strong_count(&base) <= 15 {
+                let root = base.clone();
+                std::thread::spawn(move || handle(&root, &mut Session::default(), conn));
+            }
         }
     });
     Ok(())
@@ -338,7 +391,7 @@ fn batch_budget_and_frame_boundaries_are_independent() {
         vec![255, 1, 0, 0, 0, 4, b'{'],
     ] {
         let mut out = Vec::new();
-        assert!(serve_requests(root, bad.as_slice(), &mut out).is_err());
+        assert!(serve_requests(root, &mut Session::default(), bad.as_slice(), &mut out).is_err());
         assert!(out.is_empty());
     }
     let mut data = vec![255, BATCH];
@@ -352,7 +405,7 @@ fn batch_budget_and_frame_boundaries_are_independent() {
         data.extend_from_slice(row);
     }
     let mut out = Vec::new();
-    serve_requests(root, data.as_slice(), &mut out).unwrap();
+    serve_requests(root, &mut Session::default(), data.as_slice(), &mut out).unwrap();
     let text = std::str::from_utf8(&out).unwrap();
     assert_eq!(text.lines().count(), usize::from(BATCH));
     for (i, row) in text.lines().enumerate() {
@@ -363,11 +416,25 @@ fn batch_budget_and_frame_boundaries_are_independent() {
     }
     data[0] = 254;
     let mut buffered = Vec::new();
-    serve_requests(root, data.as_slice(), &mut buffered).unwrap();
+    serve_requests(
+        root,
+        &mut Session::default(),
+        data.as_slice(),
+        &mut buffered,
+    )
+    .unwrap();
     assert_eq!(out, buffered);
     data.pop();
     buffered.clear();
-    assert!(serve_requests(root, data.as_slice(), &mut buffered).is_err());
+    assert!(
+        serve_requests(
+            root,
+            &mut Session::default(),
+            data.as_slice(),
+            &mut buffered
+        )
+        .is_err()
+    );
     assert!(buffered.is_empty());
     let mut budget = BUDGET;
     let mut body = Vec::new();
@@ -378,4 +445,32 @@ fn batch_budget_and_frame_boundaries_are_independent() {
     }
     assert_eq!(budget, 0);
     assert!(read_frame(&mut request.as_slice(), &mut budget, &mut body).is_err());
+}
+
+#[test]
+fn session_reuses_only_identical_bounded_policy_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("access.json");
+    let mut session = Session::default();
+    let request = json!({"payload":r#"{"agent":"absent"}"#});
+    for size in [MAX, MAX, MAX + 1, 8] {
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(size, b' ');
+        fs::write(&path, &bytes)?;
+        assert!(dispatch_one(root, &request, &mut session).is_err());
+        assert_eq!(
+            session.policy.as_ref().map(|p| &p.0),
+            (size <= MAX).then_some(&bytes)
+        );
+        assert!(session.store.is_none());
+    }
+    fs::write(&path, b"invalid!")?;
+    assert!(
+        dispatch_one(root, &request, &mut session)
+            .unwrap_err()
+            .downcast_ref::<serde_json::Error>()
+            .is_some()
+    );
+    Ok(())
 }

@@ -32,8 +32,19 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::private(root)?;
         let cfg: Value = input::parse(&fs::read(root.join("access.json"))?)?;
-        let org = field(&cfg, "organization")?.to_owned();
-        let department = field(&cfg, "department")?.to_owned();
+        Self::open_database(root, &cfg)
+    }
+    pub fn open_agent(root: &Path, snapshot: &[u8], cfg: &Value) -> Result<Self> {
+        Self::private(root)?;
+        ensure!(
+            fs::read(root.join("access.json"))? == snapshot,
+            "policy changed"
+        );
+        Self::open_database(root, cfg)
+    }
+    fn open_database(root: &Path, cfg: &Value) -> Result<Self> {
+        let org = field(cfg, "organization")?.to_owned();
+        let department = field(cfg, "department")?.to_owned();
         let path = root.canonicalize()?.join("mdm.db");
         let db = Connection::open_with_flags(
             &path,

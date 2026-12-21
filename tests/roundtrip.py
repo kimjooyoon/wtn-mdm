@@ -120,6 +120,31 @@ with tempfile.TemporaryDirectory() as d:
     assert json.loads(stream.readline())['error']=='request_denied'
     assert json.loads(stream.readline())['auth']==auth
     assert stream.readline()==b''
+  with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
+   c.settimeout(5)
+   c.connect('agent.sock')
+   with c.makefile('rb') as stream:
+    c.sendall(bytes.fromhex(batch['prefix_hex']['send_one_read_one'])+bytes([2])+frame(sign(op='observe',pin=pin)))
+    assert json.loads(stream.readline())['phase']=='enrolled'
+    assert rpc(sign(op='observe',pin=pin))['phase']=='enrolled'
+    pending=sign(op='observe',pin=pin)
+    stamp=access.stat()
+    restricted=original.replace('"observe"','"blocked"')
+    assert len(restricted)==len(original) and restricted!=original
+    access.write_text(restricted)
+    os.utime(access,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+    c.sendall(frame(pending))
+    assert json.loads(stream.readline())['error']=='request_denied'
+    assert stream.readline()==b''
+  assert rpc(pending)['error']=='request_denied'
+  access.write_text(original)
+  assert rpc(pending)['phase']=='enrolled'
+  assert rpc(pending)['error']=='request_denied'
+  access.write_text(original.replace('"agents": {','"agents": {}, "agents": {'))
+  pending=sign(op='observe',pin=pin)
+  assert rpc(pending)['error']=='request_denied'
+  access.write_text(original)
+  assert rpc(pending)['phase']=='enrolled'
   assert rpc(fresh)['error']=='request_denied'
   with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
    c.settimeout(5)
