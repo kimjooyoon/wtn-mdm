@@ -10,8 +10,11 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
+use store::{Store, state};
+mod auth;
+mod store;
 use uuid::Uuid;
+mod fleet;
 mod profile;
 mod transport;
 const MAX: usize = 1024 * 1024;
@@ -79,15 +82,6 @@ struct Device {
     revision: u64,
     last_push: u64,
     posture_until: u64,
-}
-fn save(path: &Path, d: &Device) -> Result<()> {
-    let root = path.parent().unwrap();
-    let mut f = NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut f, d)?;
-    f.as_file().sync_all()?;
-    f.persist(path)?;
-    fs::File::open(root)?.sync_all()?;
-    Ok(())
 }
 fn enrollment(r: &Value) -> Result<Device> {
     let topic = field(r, "topic")?;
@@ -251,10 +245,16 @@ impl Device {
                 self.posture_until = if status == "Acknowledged"
                     && p.get("SecurityInfo")
                         .and_then(Plist::as_dictionary)
-                        .and_then(|v| v.get("FDE_Enabled"))
-                        .and_then(Plist::as_boolean)
-                        == Some(true)
-                {
+                        .is_some_and(|v| {
+                            let yes = |k: &str| v.get(k).and_then(Plist::as_boolean) == Some(true);
+                            yes("FDE_Enabled")
+                                && yes("SystemIntegrityProtectionEnabled")
+                                && v.get("FirewallSettings")
+                                    .and_then(Plist::as_dictionary)
+                                    .and_then(|fw| fw.get("FirewallEnabled"))
+                                    .and_then(Plist::as_boolean)
+                                    == Some(true)
+                        }) {
                     (now()? + 900).min(self.expires)
                 } else {
                     0
@@ -298,73 +298,37 @@ impl Device {
         Ok(job.body.clone())
     }
 }
-fn lock_root(root: &Path, pin: &str) -> Result<fs::File> {
-    ensure!(valid_pin(pin), "certificate SHA256 required");
-    let m = fs::symlink_metadata(root)?;
-    ensure!(
-        m.is_dir() && m.permissions().mode() & 0o077 == 0,
-        "private state directory required"
-    );
-    let lock = fs::File::open(root)?;
-    lock.lock()?;
-    Ok(lock)
-}
-fn rotate(root: &Path, pin: &str, r: &Value) -> Result<Value> {
-    let _lock = lock_root(root, pin)?;
-    let next = field(r, "next_pin")?;
-    ensure!(
-        valid_pin(next) && !root.join(next).try_exists()?,
-        "fresh certificate required"
-    );
-    let path = root.join(pin);
-    let mut old: Device = serde_json::from_slice(&fs::read(&path)?)?;
-    ensure!(
-        old.phase == "active" && old.expires > now()?,
-        "inactive identity"
-    );
-    let new = enrollment(
-        &json!({"udid":old.udid,"topic":old.topic,"origin":old.origin,"expires":r["expires"]}),
-    )?;
-    old.close();
-    old.revision += 1;
-    save(&path, &old)?;
-    save(&root.join(next), &new)?;
-    Ok(json!({"changed":true,"phase":new.phase,"_links":{"observe":{"op":"observe","pin":next}}}))
-}
-fn state(
+fn device(
     root: &Path,
     pin: &str,
-    action: impl FnOnce(&mut Device) -> Result<Value>,
-    create: Option<&Value>,
-) -> Result<Value> {
-    let _lock = lock_root(root, pin)?;
-    let path = root.join(pin);
-    if let Some(r) = create {
-        ensure!(!path.try_exists()?, "existing or revoked identity");
-        save(&path, &enrollment(r)?)?;
-        return Ok(json!({"phase":"enrolled","_links":{"observe":{"op":"observe","pin":pin}}}));
-    }
-    let mut d: Device = serde_json::from_slice(&fs::read(&path)?)?;
-    let mut result = action(&mut d)?;
-    if result["changed"] == true {
-        d.revision += 1;
-        save(&path, &d)?;
-    }
-    result["revision"] = json!(d.revision);
-    Ok(result)
-}
-fn device(root: &Path, pin: &str, check: bool, bytes: &[u8]) -> Result<String> {
+    cn: Option<&str>,
+    cert_expires: u64,
+    check: bool,
+    bytes: &[u8],
+) -> Result<String> {
     ensure!(bytes.len() <= MAX, "oversized");
     let body = Plist::from_reader(std::io::Cursor::new(bytes))?;
     let p = body.as_dictionary().context("plist expected")?;
+    let mut store = Store::open(root)?;
+    store.operation = if check { "checkin" } else { "receipt" }.into();
+    if check
+        && let Some(cn) = cn
+        && cn.starts_with("wtn-")
+        && store.load(pin)?.is_none()
+    {
+        store.accept(pin, cn, p, cert_expires)?;
+        return Ok(String::new());
+    }
     let r = state(
-        root,
+        &store,
         pin,
         |d| {
             ensure!(
                 d.udid == text(p, "UDID")? && d.phase != "revoked" && d.expires > now()?,
                 "device denied"
             );
+            let old_expiry = d.expires;
+            d.expires = d.expires.min(cert_expires);
             let before = (
                 d.phase.clone(),
                 d.token.clone(),
@@ -387,7 +351,8 @@ fn device(root: &Path, pin: &str, check: bool, bytes: &[u8]) -> Result<String> {
                     .first()
                     .map(|j| (j.uuid.clone(), j.sent, j.attempts)),
             );
-            Ok(json!({"changed":before!=after,"xml":xml}))
+            let detail=json!({"status":p.get(if check{"MessageType"}else{"Status"}).and_then(Plist::as_string),"uuid":p.get("CommandUUID").and_then(Plist::as_string),"next":d.queue.first().map(|j|&j.uuid),"posture_until":d.posture_until}).to_string();
+            Ok(json!({"changed":before!=after || old_expiry!=d.expires,"xml":xml,"detail":detail}))
         },
         None,
     )?;
@@ -422,19 +387,23 @@ fn links(d: &Device, pin: &str, t: u64) -> Value {
     }
     actions
 }
-fn agent(root: &Path, r: &Value) -> Result<Value> {
+fn agent(root: &Store, r: &Value) -> Result<Value> {
     let op = field(r, "op")?;
+    if matches!(op, "fleet" | "refresh_posture") {
+        return fleet::run(root, r, op == "refresh_posture");
+    }
     if op == "profile" {
         return profile::generate(r);
     }
-    if op == "discover" {
-        return Ok(
-            json!({"_links":{"profile":{"op":"profile","required":["topic","origin","scep","challenge"]},"enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},"observe":{"op":"observe","required":["pin"]},"queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},"push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},"max_attempts":5,"max_queue":32}),
-        );
+    if op == "audit" {
+        return root.history(r);
+    }
+    if op == "invite" {
+        return root.invite(r);
     }
     let pin = field(r, "pin")?;
     if op == "rotate" {
-        return rotate(root, pin, r);
+        return root.rotate(pin, r);
     }
     state(
         root,
@@ -471,6 +440,7 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
                         } else {
                             ensure!(d.queue.len() < 32, "queue full");
                             result["uuid"] = json!(job.uuid);
+                            result["detail"] = json!(format!("{} {}", job.request, job.uuid));
                             d.queue.push(job);
                             result["changed"] = json!(true);
                         }
@@ -479,7 +449,7 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
                             !d.queue.is_empty() && now()?.saturating_sub(d.last_push) >= 30,
                             "no work or throttled"
                         );
-                        transport::push(root, d)?;
+                        result["status"] = json!("scheduled");
                         d.last_push = now()?;
                         result["changed"] = json!(true);
                     }
@@ -492,18 +462,24 @@ fn agent(root: &Path, r: &Value) -> Result<Value> {
         (op == "enroll").then_some(r),
     )
 }
+fn discover() -> Value {
+    json!({"auth":{"domain":"wtn-mdm/v1","algorithm":"Ed25519","sign":"payload UTF-8","envelope":["payload","signature"],"hex":true,"fields":["agent","organization","department","nonce","until","op"],"ttl":60,"socket":"unix-stream-json-eof","policy":{"file":"access.json","keys":["organization","department","agents"],"agents":{"<agent>":["public_key","expires","operations","commands"]}}},"_links":{"audit":{"op":"audit","after":0},"invite":{"op":"invite","required":["topic","origin","scep","challenge","udid","expires"]},"fleet":{"op":"fleet","required":["pins"],"max_items":fleet::LIMIT,"row_order":"pins","atomic":"device"},"profile":{"op":"profile","required":["topic","origin","scep","challenge"]},"enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},"observe":{"op":"observe","required":["pin"]},"queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},"push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},"max_attempts":5,"max_queue":32})
+}
 fn run() -> Result<Value> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
-        [] => agent(Path::new("."), &json!({"op":"discover"})),
+        [] => Ok(discover()),
         [dir] => {
             let mut b = Vec::new();
             std::io::stdin().take(MAX as u64 + 1).read_to_end(&mut b)?;
             ensure!(b.len() <= MAX, "oversized request");
-            agent(Path::new(dir), &serde_json::from_slice(&b)?)
+            auth::dispatch(Path::new(dir), &serde_json::from_slice(&b)?)
         }
-        [dir, verb, addr] if verb == "serve" => transport::serve(Path::new(dir), addr),
-        _ => bail!("wtn-mdm [STATE [serve BIND]]"),
+        [dir, verb, addr] if verb == "serve" => transport::serve(Path::new(dir), addr, None),
+        [dir, verb, addr, socket] if verb == "serve" => {
+            transport::serve(Path::new(dir), addr, Some(Path::new(socket)))
+        }
+        _ => bail!("wtn-mdm [STATE [serve BIND [SOCKET]]]"),
     }
 }
 fn main() -> std::process::ExitCode {
@@ -539,5 +515,23 @@ fn retries_stop_and_do_not_stall() -> Result<()> {
     assert!(d.next(idle)?.is_empty());
     assert_eq!(d.results[0]["status"], "RetryExhausted");
     assert!(d.next(idle)?.contains("SecurityInfo"));
+    Ok(())
+}
+
+#[test]
+fn security_requires_all_signals() -> Result<()> {
+    for mask in 0..8 {
+        let mut d = enrollment(
+            &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+3600}),
+        )?;
+        d.phase = "active".into();
+        d.posture_until = now()? + 60;
+        let mut job = command(&d, &json!({"request":"SecurityInfo"}))?;
+        job.sent = true;
+        let report = plist!({"Status":"Acknowledged","CommandUUID":job.uuid.clone(),"SecurityInfo":{"FDE_Enabled":mask&1!=0,"SystemIntegrityProtectionEnabled":mask&2!=0,"FirewallSettings":{"FirewallEnabled":mask&4!=0}}});
+        d.queue.push(job);
+        d.next(report.as_dictionary().unwrap())?;
+        assert_eq!(d.posture_until > now()?, mask == 7);
+    }
     Ok(())
 }

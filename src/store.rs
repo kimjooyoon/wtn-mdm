@@ -1,0 +1,216 @@
+use super::*;
+use rusqlite::{Connection, OptionalExtension, params};
+pub struct Store {
+    pub db: Connection,
+    pub actor: String,
+    pub operation: String,
+    pub org: String,
+    pub department: String,
+}
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        let m = fs::symlink_metadata(root)?;
+        ensure!(
+            m.is_dir() && m.permissions().mode() & 0o077 == 0,
+            "private state directory required"
+        );
+        let cfg: Value = serde_json::from_slice(&fs::read(root.join("access.json"))?)?;
+        let org = field(&cfg, "organization")?.to_owned();
+        let department = field(&cfg, "department")?.to_owned();
+        let path = root.join("mdm.db");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS scope(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT,dept TEXT);
+ CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY,rev INTEGER,body BLOB);
+ CREATE TABLE IF NOT EXISTS invites(cn TEXT PRIMARY KEY,until INTEGER,body BLOB);
+ CREATE TABLE IF NOT EXISTS nonces(actor TEXT,nonce TEXT,until INTEGER,PRIMARY KEY(actor,nonce));
+ CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,at INTEGER,actor TEXT,op TEXT,pin TEXT,rev INTEGER,detail TEXT);
+ CREATE TABLE IF NOT EXISTS pushes(pin TEXT PRIMARY KEY,ready INTEGER,tries INTEGER);")?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM scope)", [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            db.execute(
+                "INSERT INTO scope SELECT 1,?1,?2 WHERE NOT EXISTS(SELECT 1 FROM scope)",
+                params![org, department],
+            )?;
+        }
+        ensure!(
+            db.query_row(
+                "SELECT org=?1 AND dept=?2 FROM scope",
+                params![org, department],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "scope mismatch"
+        );
+        Ok(Self {
+            db,
+            actor: "device".into(),
+            operation: "checkin".into(),
+            org,
+            department,
+        })
+    }
+    pub fn audit(&self, c: &Connection, pin: &str, rev: u64, detail: &str) -> Result<()> {
+        c.execute(
+            "INSERT INTO audit(at,actor,op,pin,rev,detail) VALUES(?,?,?,?,?,?)",
+            params![
+                now()? as i64,
+                self.actor,
+                self.operation,
+                pin,
+                rev as i64,
+                detail
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn history(&self, r: &Value) -> Result<Value> {
+        let after = r.get("after").map_or(Ok(0), |v| {
+            v.as_i64().filter(|n| *n >= 0).context("invalid cursor")
+        })?;
+        let mut q = self.db.prepare(
+            "SELECT seq,at,actor,op,pin,rev,detail FROM audit WHERE seq>? ORDER BY seq LIMIT 256",
+        )?;
+        let rows = q
+            .query_map([after], |r| {
+                Ok(json!([
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?
+                ]))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let cursor = rows.last().and_then(|v| v[0].as_i64()).unwrap_or(after);
+        Ok(
+            json!({"columns":["seq","at","actor","op","pin","revision","detail"],"rows":rows,"_links":{"next":{"op":"audit","after":cursor}}}),
+        )
+    }
+    pub fn load(&self, pin: &str) -> Result<Option<Device>> {
+        ensure!(valid_pin(pin), "invalid pin");
+        let raw = self
+            .db
+            .query_row("SELECT body FROM devices WHERE pin=?", [pin], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?;
+        Ok(raw.map(|b| serde_json::from_slice(&b)).transpose()?)
+    }
+    fn write(&self, c: &Connection, pin: &str, d: &Device, detail: &str) -> Result<()> {
+        ensure!(valid_pin(pin), "invalid pin");
+        let raw = serde_json::to_vec(d)?;
+        if d.revision == 1 {
+            c.execute("INSERT INTO devices VALUES(?,1,?)", params![pin, raw])
+                .context("existing or revoked identity")?;
+        } else {
+            ensure!(
+                c.execute(
+                    "UPDATE devices SET rev=?,body=? WHERE pin=? AND rev=?",
+                    params![d.revision as i64, raw, pin, d.revision as i64 - 1]
+                )? == 1,
+                "revision conflict"
+            );
+        }
+        if d.queue.is_empty() {
+            c.execute("DELETE FROM pushes WHERE pin=?", [pin])?;
+        }
+        self.audit(c, pin, d.revision, detail)
+    }
+    pub fn rotate(&self, pin: &str, r: &Value) -> Result<Value> {
+        let next = field(r, "next_pin")?;
+        let mut old = self.load(pin)?.context("unknown device")?;
+        ensure!(
+            old.phase == "active" && old.expires > now()?,
+            "inactive identity"
+        );
+        let new = enrollment(
+            &json!({"udid":old.udid,"topic":old.topic,"origin":old.origin,"expires":r["expires"]}),
+        )?;
+        old.close();
+        old.revision += 1;
+        let tx = self.db.unchecked_transaction()?;
+        self.write(&tx, pin, &old, "revoked")?;
+        self.write(&tx, next, &new, "replacement")?;
+        tx.commit()?;
+        Ok(
+            json!({"changed":true,"phase":new.phase,"_links":{"observe":{"op":"observe","pin":next}}}),
+        )
+    }
+    pub fn invite(&self, r: &Value) -> Result<Value> {
+        let d = enrollment(r)?;
+        let cn = format!("wtn-{}", id());
+        let mut input = r.clone();
+        input["subject"] = json!(cn);
+        let mut profile = profile::generate(&input)?;
+        let until = d.expires.min(now()? + 600);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM invites WHERE until<=?", [now()? as i64])?;
+        tx.execute(
+            "INSERT INTO invites VALUES(?,?,?)",
+            params![cn, until as i64, serde_json::to_vec(&d)?],
+        )?;
+        self.audit(&tx, "", 0, &cn)?;
+        tx.commit()?;
+        profile["_links"] = json!({"next":{"op":"audit"}});
+        profile["subject"] = json!(cn);
+        profile["until"] = json!(until);
+        Ok(profile)
+    }
+    pub fn accept(&self, pin: &str, cn: &str, p: &Dictionary, cert_expires: u64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let raw: Vec<u8> = tx.query_row(
+            "DELETE FROM invites WHERE cn=? AND until>? RETURNING body",
+            params![cn, now()? as i64],
+            |r| r.get(0),
+        )?;
+        let mut d: Device = serde_json::from_slice(&raw)?;
+        ensure!(
+            text(p, "MessageType")? == "Authenticate" && text(p, "UDID")? == d.udid,
+            "invalid enrollment"
+        );
+        d.expires = d.expires.min(cert_expires);
+        d.checkin(p)?;
+        self.write(&tx, pin, &d, cn)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+pub fn state(
+    store: &Store,
+    pin: &str,
+    action: impl FnOnce(&mut Device) -> Result<Value>,
+    create: Option<&Value>,
+) -> Result<Value> {
+    if let Some(r) = create {
+        let d = enrollment(r)?;
+        let tx = store.db.unchecked_transaction()?;
+        store.write(&tx, pin, &d, "enrolled")?;
+        tx.commit()?;
+        return Ok(json!({"phase":"enrolled","_links":{"observe":{"op":"observe","pin":pin}}}));
+    }
+    let mut d = store.load(pin)?.context("unknown identity")?;
+    let mut result = action(&mut d)?;
+    if result["changed"] == true {
+        d.revision += 1;
+        let tx = store.db.unchecked_transaction()?;
+        store.write(&tx, pin, &d, result["detail"].as_str().unwrap_or(&d.phase))?;
+        if store.operation == "push" {
+            tx.execute(
+                "INSERT OR IGNORE INTO pushes VALUES(?,?,0)",
+                params![pin, now()? as i64],
+            )?;
+        }
+        tx.commit()?;
+    }
+    result["revision"] = json!(d.revision);
+    Ok(result)
+}

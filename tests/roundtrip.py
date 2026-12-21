@@ -1,7 +1,10 @@
-import hashlib,http.client,json,os,plistlib,ssl,subprocess,sys,tempfile,time
+import socket,sqlite3,hashlib,http.client,json,os,plistlib,ssl,subprocess,sys,tempfile,time
 from pathlib import Path
 exe=Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as d:
+ root=Path(d)
+ d=str(root/'mdm')
+ Path(d).mkdir(mode=0o700)
  os.chdir(d)
  os.chmod('.',0o700)
  def crypto(args):
@@ -12,18 +15,48 @@ with tempfile.TemporaryDirectory() as d:
   crypto(f'req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={name}')
   crypto(f'x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out {name}.pem -days 1 -extfile ext')
  pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path('device.pem').read_text())).hexdigest()
- def agent(op,ok=True,**params):
-  result=subprocess.run([exe,d],input=json.dumps(dict(op=op,pin=pin,**params)),text=True,capture_output=True)
-  assert result.returncode==int(not ok),(op,result.stderr)
+ crypto('genpkey -algorithm ED25519 -out agent.key')
+ crypto('pkey -in agent.key -pubout -outform DER -out pub')
+ ops=['observe','enroll','queue','rotate','push','revoke','audit','fleet','refresh_posture','invite','profile']
+ perms=dict(public_key=Path('pub').read_bytes()[-32:].hex(),operations=ops,commands=['DeviceInformation','SecurityInfo','InstallProfile','RemoveProfile','InstallApplication'],expires=int(time.time())+600)
+ Path('access.json').write_text(json.dumps(dict(organization='mdm.org',department='eng',agents={'test':perms})))
+ def sign(**r):
+  payload=json.dumps(dict(dict(agent='test',domain='wtn-mdm/v1',organization='mdm.org',department='eng',nonce=os.urandom(16).hex(),until=int(time.time())+60),**r))
+  Path('input').write_text(payload)
+  crypto('pkeyutl -sign -inkey agent.key -rawin -in input -out sig')
+  return dict(payload=payload,signature=Path('sig').read_bytes().hex())
+ def execute(data,ok=True):
+  result=subprocess.run([exe,d],input=json.dumps(data),text=True,capture_output=True)
+  assert result.returncode==int(not ok),(data.get('payload','')[:200],result.stderr)
   return json.loads(result.stdout if ok else result.stderr)
+ def agent(op,ok=True,**params):
+  return execute(sign(**dict(dict(op=op,pin=pin),**params)),ok)
+ execute(dict(op='observe',pin=pin),False)
+ challenge=sign(op='audit')
+ execute(challenge);execute(challenge,False)
+ execute(dict(challenge,payload=challenge['payload']+' '),False)
+ for invalid in [dict(organization='other'),dict(department='other'),dict(until=0),dict(until=int(time.time())+120),dict(agent='other')]:
+  agent('audit',False,**invalid)
  topic='com.apple.mgmt.External.test'
  def enroll(ok=True):
   return agent('enroll',ok,topic=topic,udid='mac',origin='https://pkg.example.org',expires=int(time.time())+300)
  enroll();enroll(False)
  assert set(agent('observe')['_links'])=={'observe','revoke'}
- server=subprocess.Popen([exe,d,'serve','127.0.0.1:0'],stdout=subprocess.PIPE,text=True)
+ server=subprocess.Popen([exe,d,'serve','127.0.0.1:0','agent.sock'],stdout=subprocess.PIPE,text=True)
  try:
   port=int(json.loads(server.stdout.readline())['address'].split(':')[1])
+  def rpc(request):
+   with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
+    c.settimeout(5)
+    c.connect('agent.sock')
+    c.sendall(json.dumps(request).encode());c.shutdown(socket.SHUT_WR)
+    return json.load(c.makefile('rb'))
+  request=sign(op='observe',pin=pin)
+  from concurrent.futures import ThreadPoolExecutor
+  with ThreadPoolExecutor(8) as pool:
+   replies=list(pool.map(rpc,[request]*8))
+  assert sum(r.get('phase')=='enrolled' for r in replies)==1
+  assert 'error' in rpc(request) and 'error' in rpc(dict(op='observe',pin=pin))
   def send(check=False,ok=True,client='device',udid='mac',**fields):
    ctx=ssl.create_default_context(cafile='ca.pem')
    ctx.verify_flags |= ssl.VERIFY_X509_STRICT
@@ -39,16 +72,26 @@ with tempfile.TemporaryDirectory() as d:
   send(True,**auth)
   send(True,MessageType='TokenUpdate',Topic=topic,Token=b'12345',PushMagic='secret')
   assert agent('observe')['phase']=='active'
+  config=json.loads(Path('access.json').read_text())
+  config['agents']['test']['operations']=['observe','queue']
+  config['agents']['test']['commands']=['DeviceInformation']
+  Path('access.json').write_text(json.dumps(config))
+  assert set(agent('observe')['_links'])=={'observe','DeviceInformation'}
+  agent('queue',False,request='SecurityInfo')
+  agent('revoke',False)
+  config['agents']['test']=perms
+  Path('access.json').write_text(json.dumps(config))
   for command in ['DeviceLock','EraseDevice','Unrecognized']:
    agent('queue',False,request=command)
   agent('queue',False,request='InstallApplication',manifest='https://other.example.org/a')
   assert not send(Status='Idle')
   actions=agent('observe')['_links']
   assert 'push' not in actions and actions['InstallApplication']['required']==['manifest']
-  job=json.loads(subprocess.check_output([exe,d],input=json.dumps(actions['DeviceInformation']),text=True))
+  job=agent(**actions['DeviceInformation'])
   assert job['_links']['push']['pin']==pin
   assert not agent('queue',request='DeviceInformation')['changed']
   assert 'secret' not in json.dumps(agent('observe'))
+  assert agent('push')['status']=='scheduled'
   agent('push',False)
   first=send(Status='Idle')
   assert first['CommandUUID']==job['uuid']
@@ -63,16 +106,11 @@ with tempfile.TemporaryDirectory() as d:
   assert not send(**receipt)
   for expected in ('InstallProfile','RemoveProfile','InstallApplication','SecurityInfo'):
    assert current['Command']['RequestType']==expected
-   current=send(Status='Acknowledged',CommandUUID=current['CommandUUID'],SecurityInfo={'FDE_Enabled':True})
+   current=send(Status='Acknowledged',CommandUUID=current['CommandUUID'],SecurityInfo={'FDE_Enabled':True,'SystemIntegrityProtectionEnabled':True,'FirewallSettings':{'FirewallEnabled':True}})
   assert not current and len(agent('observe')['results'])==5
   assert agent('observe')['posture_until']>int(time.time())
   if 'WTN_INTEGRATION' in os.environ:
    checker=Path(os.environ['WTN_INTEGRATION']).resolve()
-   root=Path(d)/'controller'
-   root.mkdir(mode=0o700)
-   (root/'mdm').mkdir(mode=0o700)
-   (root/'mdm'/pin).write_bytes(Path(pin).read_bytes())
-   (root/'mdm'/pin).chmod(0o600)
    who='a'*64
    binding=root/'bindings.json'
    binding.write_text(json.dumps(dict(organization='mdm.org',devices={who:dict(device_id=pin,user_id='agent',department='eng')})))
@@ -85,7 +123,6 @@ with tempfile.TemporaryDirectory() as d:
    probe(True)
   send(True,MessageType='CheckOut',Topic=topic)
   if 'WTN_INTEGRATION' in os.environ:
-   (root/'mdm'/pin).write_bytes(Path(pin).read_bytes())
    probe(False)
   send(False,False,Status='Idle')
   enroll(False)
@@ -104,6 +141,13 @@ with tempfile.TemporaryDirectory() as d:
   nxt=fingerprint('renewed')
   agent('rotate',False,next_pin=nxt,expires=0)
   assert agent('observe')['phase']=='active'
+  with sqlite3.connect('mdm.db') as db:
+   db.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON devices BEGIN SELECT RAISE(ABORT,'injected'); END")
+  agent('rotate',False,next_pin=nxt,expires=expiry)
+  assert agent('observe')['phase']=='active'
+  with sqlite3.connect('mdm.db') as db:
+   assert db.execute("SELECT count(*) FROM devices WHERE pin=?",(nxt,)).fetchone()[0]==0
+   db.execute("DROP TRIGGER fail_insert")
   agent('rotate',next_pin=nxt,expires=expiry)
   send(False,False,client='unknown',Status='Idle')
   assert agent('observe')['phase']=='revoked' and set(agent('observe')['_links'])=={'observe'}
@@ -114,6 +158,28 @@ with tempfile.TemporaryDirectory() as d:
   send(True,client='renewed',MessageType='TokenUpdate',Topic=topic,Token=b'987',PushMagic='fresh')
   assert not send(client='renewed',Status='Idle')
   assert agent('observe')['posture_until']==0
-  print(json.dumps(dict(mtls=True,rotation=True,commands=5,revoked=True,apns_live=False,physical_mac=False)))
+  snapshot=agent('fleet',pins=[revoked,pin])
+  assert snapshot['_links']['refresh']==dict(op='refresh_posture',pins=[pin])
+  assert agent(**snapshot['_links']['refresh'])['changed']==1
+  assert agent(**snapshot['_links']['refresh'])['changed']==0
+  cmd=send(client='renewed',Status='Idle')
+  assert cmd['Command']['RequestType']=='SecurityInfo'
+  assert not send(client='renewed',Status='Acknowledged',CommandUUID=cmd['CommandUUID'],SecurityInfo={'FDE_Enabled':True,'SystemIntegrityProtectionEnabled':True,'FirewallSettings':{'FirewallEnabled':True}})
+  current=agent('fleet',pins=[pin])
+  assert current['rows'][0][0]=='current' and 'refresh' not in current['_links']
+  invite=agent('invite',topic=topic,origin='https://pkg.example.org',scep='https://ca.example.org/scep',challenge='fixture',udid='mac2',expires=int(time.time())+600)
+  cn=invite['subject']
+  assert plistlib.loads(invite['mobileconfig'].encode())['PayloadContent'][0]['PayloadContent']['Subject']==[[['CN',cn]]]
+  for name in ['auto','duplicate']:
+   crypto(f'req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={cn}')
+   crypto(f'x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out {name}.pem -days 1 -extfile ext')
+   send(True,False,client=name,udid='bad',**auth)
+   send(True,name=='auto',client=name,udid='mac2',**auth)
+  pin=fingerprint('auto')
+  assert agent('observe')['phase']=='authenticated'
+  agent('revoke')
+  events=agent('audit')['rows']
+  assert len(events)>64 and all('secret' not in str(row) for row in events)
+  print(json.dumps(dict(invite=True,signed=True,fleet=True,mtls=True,rotation=True,commands=5,revoked=True,apns_live=False,physical_mac=False)))
  finally:
   server.terminate();server.wait(timeout=5)

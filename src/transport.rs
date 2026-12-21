@@ -6,57 +6,84 @@ use rustls::{
 };
 use std::{
     net::{TcpListener, TcpStream},
-    process::{Command, Stdio},
     sync::Arc,
     time::Duration,
 };
 
-pub fn push(root: &Path, d: &Device) -> Result<()> {
-    let cert = root.join("apns.pem");
+fn client(root: &Path) -> Result<reqwest::blocking::ClientBuilder> {
     let key = root.join("apns.key");
     ensure!(
         fs::symlink_metadata(&key)?.permissions().mode() & 0o077 == 0,
         "unsafe APNs key"
     );
-    let mut cmd = Command::new("/usr/bin/curl")
-        .env_clear()
-        .args(["-q", "--silent", "--http2", "--max-time", "10", "--cert"])
-        .arg(cert)
-        .arg("--key")
-        .arg(key)
-        .args([
-            "-H",
-            "apns-push-type: mdm",
-            "-H",
-            &format!("apns-topic: {}", d.topic),
-            "--config",
-            "-",
-            "--output",
-            "/dev/null",
-            "--write-out",
-            "%{http_code}",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = cmd.stdin.take().unwrap();
-    writeln!(
-        input,
-        "url = \"https://api.push.apple.com/3/device/{}\"",
-        d.token
+    let mut pem = fs::read(root.join("apns.pem"))?;
+    pem.push(b'\n');
+    pem.extend(fs::read(key)?);
+    Ok(reqwest::blocking::Client::builder()
+        .identity(reqwest::Identity::from_pem(&pem)?)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .http2_prior_knowledge()
+        .timeout(Duration::from_secs(10)))
+}
+fn dispatch(store: &Store, mut send: impl FnMut(&Device) -> bool) -> Result<bool> {
+    use rusqlite::{OptionalExtension, params};
+    let t = now()?;
+    let row=store.db.query_row("UPDATE pushes SET ready=?1+30,tries=tries+1 WHERE pin=(SELECT pin FROM pushes WHERE ready<=?1 ORDER BY ready LIMIT 1) RETURNING pin,tries,ready",[t as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional()?;
+    let Some((pin, tries, lease)) = row else {
+        return Ok(false);
+    };
+    let d = store.load(&pin)?.context("missing device")?;
+    let live = d.phase == "active" && d.expires > t && !d.queue.is_empty() && tries <= 5;
+    let sent = live && send(&d);
+    let tx = store.db.unchecked_transaction()?;
+    if sent || !live || tries >= 5 {
+        tx.execute(
+            "DELETE FROM pushes WHERE pin=? AND tries=? AND ready=?",
+            params![pin, tries, lease],
+        )?;
+    }
+    store.audit(
+        &tx,
+        &pin,
+        d.revision,
+        if sent {
+            "accepted"
+        } else if !live {
+            "cancelled"
+        } else {
+            "failed"
+        },
     )?;
-    writeln!(
-        input,
-        "data-binary = {}",
-        json!(json!({"mdm":d.magic}).to_string())
-    )?;
-    drop(input);
-    let response = cmd.wait_with_output()?;
-    ensure!(
-        response.status.success() && response.stdout == b"200",
-        "APNs refused notification"
-    );
-    Ok(())
+    tx.commit()?;
+    Ok(true)
+}
+fn notify(http: &reqwest::blocking::Client, endpoint: &str, d: &Device) -> bool {
+    http.post(format!("{endpoint}/3/device/{}", d.token))
+        .header("apns-push-type", "mdm")
+        .header("apns-topic", &d.topic)
+        .header("content-type", "application/json")
+        .body(json!({"mdm":d.magic}).to_string())
+        .send()
+        .is_ok_and(|r| r.status() == 200 && r.version() == reqwest::Version::HTTP_2)
+}
+fn worker(root: &Path) -> Result<()> {
+    let mut store = Store::open(root)?;
+    store.actor = "apns".into();
+    store.operation = "push".into();
+    let mut pool = None;
+    loop {
+        let work = dispatch(&store, |d| {
+            if pool.is_none() {
+                pool = client(root).and_then(|builder| Ok(builder.build()?)).ok();
+            }
+            let Some(http) = &pool else { return false };
+            notify(http, "https://api.push.apple.com", d)
+        })?;
+        if !work {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 fn request(root: &Path, stream: &mut StreamOwned<ServerConnection, TcpStream>) -> Result<String> {
@@ -102,9 +129,23 @@ fn request(root: &Path, stream: &mut StreamOwned<ServerConnection, TcpStream>) -
         .peer_certificates()
         .and_then(|v| v.first())
         .context("client certificate required")?;
-    device(root, &hash(cert.as_ref()), check, &data[start..])
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|_| anyhow::anyhow!("invalid certificate"))?;
+    let mut names = parsed.subject().iter_common_name();
+    let cn = names
+        .next()
+        .and_then(|n| n.as_str().ok())
+        .filter(|_| names.next().is_none());
+    device(
+        root,
+        &hash(cert.as_ref()),
+        cn,
+        parsed.validity().not_after.timestamp().try_into()?,
+        check,
+        &data[start..],
+    )
 }
-pub fn serve(root: &Path, addr: &str) -> Result<Value> {
+pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
     ensure!(
         fs::symlink_metadata(root)?.permissions().mode() & 0o077 == 0,
         "private root required"
@@ -129,7 +170,20 @@ pub fn serve(root: &Path, addr: &str) -> Result<Value> {
     .with_single_cert(certs, key)?;
     tls.send_tls13_tickets = 0;
     let config = Arc::new(tls);
+    Store::open(root)?;
     let listener = TcpListener::bind(addr)?;
+    if let Some(path) = socket {
+        auth::listen(root, path)?;
+    }
+    let base = root.to_path_buf();
+    std::thread::spawn(move || {
+        loop {
+            if worker(&base).is_err() {
+                eprintln!(r#"{{"error":"push_worker_unavailable"}}"#);
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
     println!(
         "{}",
         json!({"state":"listening","address":listener.local_addr()?})
@@ -158,4 +212,75 @@ pub fn serve(root: &Path, addr: &str) -> Result<Value> {
         });
     }
     bail!("listener stopped")
+}
+
+#[test]
+fn push_does_not_lock_devices_or_resurrect_revoked_jobs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        root.join("access.json"),
+        br#"{"organization":"mdm.example","department":"eng"}"#,
+    )?;
+    let mut store = Store::open(root)?;
+    let peer = Store::open(root)?;
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    for pin in [&a, &b] {
+        agent(
+            &store,
+            &json!({"op":"enroll","pin":pin,"udid":pin,"topic":"com.apple.mgmt.test","origin":"https://pkg.test","expires":now()?+900}),
+        )?;
+        state(
+            &store,
+            pin,
+            |d| {
+                d.phase = "active".into();
+                Ok(json!({"changed":true}))
+            },
+            None,
+        )?;
+        agent(
+            &store,
+            &json!({"op":"queue","pin":pin,"request":"SecurityInfo"}),
+        )?;
+    }
+    store.operation = "push".into();
+    agent(&store, &json!({"op":"push","pin":a}))?;
+    let mut calls = 0;
+    assert!(dispatch(&store, |_| {
+        calls += 1;
+        agent(&peer, &json!({"op":"revoke","pin":b})).unwrap();
+        agent(&peer, &json!({"op":"revoke","pin":a})).unwrap();
+        false
+    })?);
+    assert!(!dispatch(&store, |_| panic!())?);
+    assert_eq!(calls, 1);
+    for pin in [&a, &b] {
+        assert_eq!(store.load(pin)?.unwrap().phase, "revoked");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback HTTP/2 fixture"]
+fn pooled_h2() -> Result<()> {
+    let root = std::path::PathBuf::from(env::var("WTN_FIXTURE")?);
+    let ca = reqwest::Certificate::from_pem(&fs::read(root.join("ca.pem"))?)?;
+    let http = client(&root)?.tls_certs_only([ca]).build()?;
+    let mut d = enrollment(
+        &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+900}),
+    )?;
+    let addr: std::net::SocketAddr = env::var("WTN_LOOPBACK")?.parse()?;
+    ensure!(addr.ip().is_loopback(), "loopback required");
+    for i in 1..=2 {
+        d.token = format!("{i:064x}");
+        d.magic = format!("fixture{i}");
+        ensure!(
+            notify(&http, &format!("https://{addr}"), &d),
+            "HTTP/2 notification rejected"
+        );
+    }
+    Ok(())
 }

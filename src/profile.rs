@@ -13,10 +13,20 @@ pub fn generate(r: &Value) -> Result<Value> {
     let scep = https(field(r, "scep")?)?;
     let challenge = field(r, "challenge")?;
     let key = id();
-    let identity = plist!({
+    let mut identity = plist!({
     "PayloadType":"com.apple.security.scep","PayloadIdentifier":"io.wtn.enrollment.identity","PayloadUUID":key.clone(),"PayloadVersion":1,
     "PayloadContent":{"URL":scep.as_str(),"Challenge":challenge,"Key Type":"RSA","Keysize":2048,"Key Usage":5,"KeyIsExtractable":false}
     });
+    if let Some(subject) = r["subject"].as_str() {
+        identity
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("PayloadContent")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("Subject".into(), plist!([[["CN", subject]]]));
+    }
     let mdm = plist!({
     "PayloadType":"com.apple.mdm","PayloadIdentifier":"io.wtn.enrollment.service","PayloadUUID":id(),"PayloadVersion":1,
     "IdentityCertificateUUID":key,"ServerURL":format!("{origin}/mdm"),"CheckInURL":format!("{origin}/checkin"),
