@@ -2,6 +2,7 @@ use super::*;
 use std::collections::HashSet;
 
 pub const LIMIT: usize = 256;
+pub const MIN_BYTES: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
@@ -84,25 +85,28 @@ fn read<'a>(
     refresh: bool,
     missing: &mut Vec<(&'a str, Snapshot)>,
 ) -> Result<Value> {
-    let (snap, legacy) = {
+    let (snap, original, backfill) = {
         let mut query=store.db.prepare_cached("SELECT coalesce(f.body,d.body),f.rev IS NULL FROM devices d LEFT JOIN fleet_v1 f ON f.pin=d.pin AND f.rev=d.rev WHERE d.pin=?")?;
         let mut rows = query.query([pin])?;
         let row = rows.next()?.context("unknown identity")?;
         let bytes = row.get_ref(0)?.as_blob()?;
-        let legacy = row.get::<_, bool>(1)?;
-        let snap = if legacy {
-            Snapshot::from(&serde_json::from_slice::<Device>(bytes)?)
+        if row.get::<_, bool>(1)? {
+            let d = serde_json::from_slice::<Device>(bytes)?;
+            (Snapshot::from(&d), Some(d), bytes.len() >= MIN_BYTES)
         } else {
-            serde_json::from_slice::<Snapshot>(bytes)?
-        };
-        (snap, legacy)
+            (serde_json::from_slice::<Snapshot>(bytes)?, None, false)
+        }
     };
     let t = now()?;
     if refresh && snap.status(t) == "stale" {
-        return state(store, pin, |d| refresh_if_stale(d, now()?), None);
+        let d = match original {
+            Some(d) => d,
+            None => store.load(pin)?.context("unknown identity")?,
+        };
+        return store::apply(store, pin, d, |d| refresh_if_stale(d, now()?));
     }
     let result = snap.response(t, false);
-    if legacy {
+    if backfill {
         missing.push((pin, snap));
     }
     Ok(result)
@@ -250,7 +254,7 @@ fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()>
     )?;
     d.phase = "active".into();
     d.results
-        .push(json!({"request":"SecurityInfo","at":now()?,"plist":"private"}));
+        .push(json!({"request":"SecurityInfo","at":now()?,"plist":"private".repeat(700)}));
     a.db.execute(
         "INSERT INTO devices VALUES(?,1,?)",
         rusqlite::params![pin, serde_json::to_vec(&d)?],
@@ -283,6 +287,10 @@ fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()>
     let view = agent(&a, &fleet)?;
     assert_eq!(view["rows"][0][0], "stale");
     assert_eq!(view["rows"][0][2], 3);
+    assert_eq!(
+        a.db.query_row("SELECT count(*) FROM fleet_v1", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
     b.db.execute("DELETE FROM devices WHERE pin=?", [pin])?;
     assert_eq!(agent(&a, &fleet)?["errors"], 1);
     assert_eq!(

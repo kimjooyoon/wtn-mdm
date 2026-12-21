@@ -124,7 +124,9 @@ impl Store {
                 "revision conflict"
             );
         }
-        fleet::Snapshot::from(d).save(c, pin)?;
+        if raw.len() >= fleet::MIN_BYTES {
+            fleet::Snapshot::from(d).save(c, pin)?;
+        }
         if d.queue.is_empty() {
             c.execute("DELETE FROM pushes WHERE pin=?", [pin])?;
         }
@@ -202,7 +204,15 @@ pub fn state(
         tx.commit()?;
         return Ok(json!({"phase":"enrolled","_links":{"observe":{"op":"observe","pin":pin}}}));
     }
-    let mut d = store.load(pin)?.context("unknown identity")?;
+    let d = store.load(pin)?.context("unknown identity")?;
+    apply(store, pin, d, action)
+}
+pub fn apply(
+    store: &Store,
+    pin: &str,
+    mut d: Device,
+    action: impl FnOnce(&mut Device) -> Result<Value>,
+) -> Result<Value> {
     let mut result = action(&mut d)?;
     if result["changed"] == true {
         d.revision += 1;
