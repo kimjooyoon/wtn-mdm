@@ -88,6 +88,48 @@ with tempfile.TemporaryDirectory() as d:
    replies=list(pool.map(rpc,[request]*8))
   assert sum(r.get('phase')=='enrolled' for r in replies)==1
   assert 'error' in rpc(request) and 'error' in rpc(dict(op='observe',pin=pin))
+  batch=auth['preferred_socket']['batch']
+  def frame(request):
+   data=json.dumps(request).encode()
+   return len(data).to_bytes(4,'big')+data
+  with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
+   c.settimeout(5)
+   c.connect('agent.sock')
+   with c.makefile('rb') as stream:
+    c.sendall(bytes.fromhex(batch['prefix_hex']['send_one_read_one'])+bytes([8]))
+    fresh=sign(op='observe',pin=pin)
+    c.sendall(frame(fresh)+frame(fresh))
+    assert json.loads(stream.readline())['phase']=='enrolled'
+    assert json.loads(stream.readline())['error']=='request_denied'
+    pending=sign(op='observe',pin=pin)
+    access.write_text(json.dumps(dict(organization='mdm.org',department='eng',agents={})))
+    c.sendall(frame(pending))
+    assert json.loads(stream.readline())['error']=='request_denied'
+    access.write_text(original)
+    c.sendall(frame(pending))
+    assert json.loads(stream.readline())['phase']=='enrolled'
+    pending=sign(op='observe',pin=pin)
+    os.chmod('.',0o755)
+    try:
+     c.sendall(frame(pending))
+     assert json.loads(stream.readline())['error']=='request_denied'
+    finally:
+     os.chmod('.',0o700)
+    c.sendall(frame(pending)+frame(sign(op='observe',pin=pin,until=int(time.time())-1))+frame(dict(op='discover')))
+    assert json.loads(stream.readline())['phase']=='enrolled'
+    assert json.loads(stream.readline())['error']=='request_denied'
+    assert json.loads(stream.readline())['auth']==auth
+    assert stream.readline()==b''
+  assert rpc(fresh)['error']=='request_denied'
+  with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
+   c.settimeout(5)
+   c.connect('agent.sock')
+   n=batch['max_requests']
+   query=frame(dict(op='discover',pad='x'*32000))
+   c.sendall(bytes.fromhex(batch['prefix_hex']['send_all_then_read'])+bytes([n])+query*n)
+   with c.makefile('rb') as stream:
+    for _ in range(n):assert json.loads(stream.readline())['auth']==auth
+    assert stream.readline()==b''
   def send(check=False,ok=True,client='device',udid='mac',**fields):
    ctx=ssl.create_default_context(cafile='ca.pem')
    ctx.verify_flags |= ssl.VERIFY_X509_STRICT

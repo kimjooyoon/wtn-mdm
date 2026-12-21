@@ -1,19 +1,36 @@
 use super::*;
 use rusqlite::{Connection, params};
+use std::os::unix::fs::MetadataExt;
 pub struct Store {
     pub db: Connection,
+    identity: (u64, u64),
     pub actor: String,
     pub operation: String,
     pub org: String,
     pub department: String,
 }
 impl Store {
-    pub fn open(root: &Path) -> Result<Self> {
+    fn private(root: &Path) -> Result<()> {
         let m = fs::symlink_metadata(root)?;
         ensure!(
             m.is_dir() && m.permissions().mode() & 0o077 == 0,
             "private state directory required"
         );
+        Ok(())
+    }
+    pub fn revalidate(&self, root: &Path) -> Result<()> {
+        Self::private(root)?;
+        let file = fs::symlink_metadata(root.join("mdm.db"))?;
+        ensure!(
+            file.is_file()
+                && file.mode() & 0o777 == 0o600
+                && (file.dev(), file.ino()) == self.identity,
+            "database changed"
+        );
+        Self::check_scope(&self.db, &self.org, &self.department)
+    }
+    pub fn open(root: &Path) -> Result<Self> {
+        Self::private(root)?;
         let cfg: Value = input::parse(&fs::read(root.join("access.json"))?)?;
         let org = field(&cfg, "organization")?.to_owned();
         let department = field(&cfg, "department")?.to_owned();
@@ -22,7 +39,8 @@ impl Store {
             &path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        if fs::symlink_metadata(&path)?.permissions().mode() & 0o777 != 0o600 {
+        let file = fs::symlink_metadata(&path)?;
+        if file.permissions().mode() & 0o777 != 0o600 {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
         db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -46,21 +64,23 @@ impl Store {
                 params![org, department],
             )?;
         }
-        ensure!(
-            db.query_row(
-                "SELECT org=?1 AND dept=?2 FROM scope",
-                params![org, department],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "scope mismatch"
-        );
+        Self::check_scope(&db, &org, &department)?;
         Ok(Self {
             db,
+            identity: (file.dev(), file.ino()),
             actor: "device".into(),
             operation: "checkin".into(),
             org,
             department,
         })
+    }
+    fn check_scope(db: &Connection, org: &str, department: &str) -> Result<()> {
+        ensure!(
+            db.prepare_cached("SELECT org=?1 AND dept=?2 FROM scope")?
+                .query_row(params![org, department], |r| r.get::<_, bool>(0))?,
+            "scope mismatch"
+        );
+        Ok(())
     }
     pub fn audit(&self, c: &Connection, pin: &str, rev: u64, detail: &str) -> Result<()> {
         c.prepare_cached("INSERT INTO audit(at,actor,op,pin,rev,detail) VALUES(?,?,?,?,?,?)")?
@@ -245,5 +265,31 @@ fn database_permissions_and_symlink_rejection() -> Result<()> {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
     drop(Store::open(root)?);
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn reused_store_rechecks_scope_and_file_identity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        root.join("access.json"),
+        br#"{"organization":"org","department":"eng"}"#,
+    )?;
+    let store = Store::open(root)?;
+    store.revalidate(root)?;
+    store.db.execute("UPDATE scope SET dept='other'", [])?;
+    assert!(store.revalidate(root).is_err());
+    store.db.execute("UPDATE scope SET dept='eng'", [])?;
+    store.revalidate(root)?;
+    let other = tempfile::tempdir()?;
+    fs::set_permissions(other.path(), fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        other.path().join("access.json"),
+        fs::read(root.join("access.json"))?,
+    )?;
+    drop(Store::open(other.path())?);
+    assert!(store.revalidate(other.path()).is_err());
     Ok(())
 }

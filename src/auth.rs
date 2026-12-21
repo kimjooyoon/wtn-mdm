@@ -32,23 +32,27 @@ fn reserve_nonce(
 ) -> Result<()> {
     let (t, until) = (i64::try_from(t)?, i64::try_from(until)?);
     ensure!(
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO admission_clock(id,at) VALUES(1,?1)
-         ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE excluded.at>=admission_clock.at",
-            [t],
-        )? == 1,
+         ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE excluded.at>=admission_clock.at"
+        )?
+        .execute([t])?
+            == 1,
         "admission clock moved backwards"
     );
-    tx.execute("DELETE FROM nonces WHERE until<=?", [t])?;
-    tx.execute(
-        "INSERT INTO nonces VALUES(?,?,?)",
-        rusqlite::params![actor, nonce, until],
-    )
-    .context("replay")?;
+    tx.prepare_cached("DELETE FROM nonces WHERE until<=?")?
+        .execute([t])?;
+    tx.prepare_cached("INSERT INTO nonces VALUES(?,?,?)")?
+        .execute(rusqlite::params![actor, nonce, until])
+        .context("replay")?;
     Ok(())
 }
 
 pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
+    dispatch_one(root, envelope, &mut None)
+}
+
+fn dispatch_one(root: &Path, envelope: &Value, slot: &mut Option<Store>) -> Result<Value> {
     if envelope["op"] == "discover" {
         return Ok(discover());
     }
@@ -69,7 +73,10 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     let nonce = field(&r, "nonce")?;
     let t = now()?;
     let until = r["until"].as_u64().context("expiration required")?;
-    let mut store = Store::open(root)?;
+    let store = match slot {
+        Some(store) => store,
+        None => slot.insert(Store::open(root)?),
+    };
     ensure!(
         r["domain"] == "wtn-mdm/v1"
             && r["organization"] == store.org
@@ -104,13 +111,14 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     store.operation = op.into();
     let tx =
         rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
+    store.revalidate(root)?;
     let t = recheck(root, &snapshot, until, now)?;
     reserve_nonce(&tx, actor, nonce, t, until)?;
     if op != "audit" {
         store.audit(&tx, "", 0, &hash(raw.as_bytes()))?;
     }
     tx.commit()?;
-    let mut reply = agent(&store, &r)?;
+    let mut reply = agent(store, &r)?;
     if let Some(links) = reply.get_mut("_links").and_then(Value::as_object_mut) {
         links.retain(|_, v| {
             let command = if v["op"] == "refresh_posture" {
@@ -131,22 +139,88 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-fn read_request(mut input: impl Read) -> Result<Value> {
+pub const BATCH: u8 = 64;
+pub const BUDGET: usize = 4 * MAX;
+
+fn read_frame(input: &mut impl Read, remaining: &mut usize, data: &mut Vec<u8>) -> Result<()> {
     let mut header = [0; 4];
-    input.read_exact(&mut header[..1])?;
-    let mut data;
-    if header[0] == 0 {
-        input.read_exact(&mut header[1..])?;
-        let size = u32::from_be_bytes(header) as usize;
-        ensure!((1..=MAX).contains(&size), "invalid request size");
-        data = vec![0; size];
-        input.read_exact(&mut data)?;
+    input.read_exact(&mut header)?;
+    let size = u32::from_be_bytes(header) as usize;
+    ensure!(
+        (1..=MAX.min(*remaining)).contains(&size),
+        "invalid request size"
+    );
+    *remaining -= size;
+    data.resize(size, 0);
+    input.read_exact(data)?;
+    Ok(())
+}
+
+fn read_request(mut input: impl Read) -> Result<Value> {
+    let mut first = [0];
+    input.read_exact(&mut first)?;
+    let mut data = Vec::new();
+    if first[0] == 0 {
+        let mut remaining = MAX;
+        read_frame(
+            &mut first.as_slice().chain(input),
+            &mut remaining,
+            &mut data,
+        )?;
     } else {
-        data = vec![header[0]];
+        data.push(first[0]);
         input.take(MAX as u64).read_to_end(&mut data)?;
         ensure!(data.len() <= MAX, "oversized request");
     }
     Ok(input::parse(&data)?)
+}
+
+fn denied() -> Value {
+    json!({"error":"request_denied","_links":{"home":{"op":"discover"}}})
+}
+
+fn serve_requests(root: &Path, mut input: impl Read, output: impl Write) -> Result<()> {
+    let mut output = std::io::BufWriter::new(output);
+    let mut first = [0];
+    input.read_exact(&mut first)?;
+    if !matches!(first[0], 254 | 255) {
+        let request = read_request(first.as_slice().chain(input))?;
+        writeln!(
+            output,
+            "{}",
+            dispatch(root, &request).unwrap_or_else(|_| denied())
+        )?;
+        output.flush()?;
+        return Ok(());
+    }
+    let mut count = [0];
+    input.read_exact(&mut count)?;
+    ensure!((1..=BATCH).contains(&count[0]), "invalid batch size");
+    let mut remaining = BUDGET;
+    let mut data = Vec::new();
+    let mut slot = None;
+    let mut queued = Vec::new();
+    let mut respond = |body: &[u8]| -> Result<()> {
+        let response = match input::parse(body) {
+            Ok(request) => dispatch_one(root, &request, &mut slot).unwrap_or_else(|_| denied()),
+            Err(_) => denied(),
+        };
+        writeln!(output, "{response}")?;
+        output.flush()?;
+        Ok(())
+    };
+    for _ in 0..count[0] {
+        read_frame(&mut input, &mut remaining, &mut data)?;
+        if first[0] == 254 {
+            queued.push(std::mem::take(&mut data));
+        } else {
+            respond(&data)?;
+        }
+    }
+    for body in queued {
+        respond(&body)?;
+    }
+    Ok(())
 }
 
 pub fn listen(root: &Path, path: &Path) -> Result<()> {
@@ -161,16 +235,13 @@ pub fn listen(root: &Path, path: &Path) -> Result<()> {
             }
             let root = base.clone();
             std::thread::spawn(move || {
-                let handle = || -> Result<Value> {
-                    let timeout = Some(std::time::Duration::from_secs(5));
-                    conn.set_read_timeout(timeout)?;
-                    conn.set_write_timeout(timeout)?;
-                    dispatch(&root, &read_request(&conn)?)
-                };
-                let response = handle().unwrap_or_else(
-                    |_| json!({"error":"request_denied","_links":{"home":{"op":"discover"}}}),
-                );
-                let _ = writeln!(conn, "{response}");
+                let timeout = Some(std::time::Duration::from_secs(5));
+                if conn.set_read_timeout(timeout).is_ok()
+                    && conn.set_write_timeout(timeout).is_ok()
+                    && serve_requests(&root, &conn, &conn).is_err()
+                {
+                    let _ = writeln!(conn, "{}", denied());
+                }
             });
         }
     });
@@ -254,4 +325,57 @@ fn bounded_agent_frames_preserve_strict_json_and_legacy_requests() {
     ] {
         assert!(read_request(bad.as_slice()).is_err());
     }
+}
+
+#[test]
+fn batch_budget_and_frame_boundaries_are_independent() {
+    let root = Path::new(".");
+    for bad in [
+        vec![255],
+        vec![255, 0],
+        vec![255, BATCH + 1],
+        vec![255, 1, 0, 0, 0, 0],
+        vec![255, 1, 0, 0, 0, 4, b'{'],
+    ] {
+        let mut out = Vec::new();
+        assert!(serve_requests(root, bad.as_slice(), &mut out).is_err());
+        assert!(out.is_empty());
+    }
+    let mut data = vec![255, BATCH];
+    for i in 0..BATCH {
+        let row: &[u8] = match i {
+            0 => br#"{"op":"discover","op":"discover"}"#,
+            1 => b"\xff",
+            _ => br#"{"op":"discover"}"#,
+        };
+        data.extend_from_slice(&(row.len() as u32).to_be_bytes());
+        data.extend_from_slice(row);
+    }
+    let mut out = Vec::new();
+    serve_requests(root, data.as_slice(), &mut out).unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    assert_eq!(text.lines().count(), usize::from(BATCH));
+    for (i, row) in text.lines().enumerate() {
+        assert_eq!(
+            input::parse(row.as_bytes()).unwrap(),
+            if i < 2 { denied() } else { discover() }
+        );
+    }
+    data[0] = 254;
+    let mut buffered = Vec::new();
+    serve_requests(root, data.as_slice(), &mut buffered).unwrap();
+    assert_eq!(out, buffered);
+    data.pop();
+    buffered.clear();
+    assert!(serve_requests(root, data.as_slice(), &mut buffered).is_err());
+    assert!(buffered.is_empty());
+    let mut budget = BUDGET;
+    let mut body = Vec::new();
+    let mut request = (MAX as u32).to_be_bytes().to_vec();
+    request.resize(MAX + 4, 0);
+    for _ in 0..4 {
+        read_frame(&mut request.as_slice(), &mut budget, &mut body).unwrap();
+    }
+    assert_eq!(budget, 0);
+    assert!(read_frame(&mut request.as_slice(), &mut budget, &mut body).is_err());
 }
