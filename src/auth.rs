@@ -255,13 +255,12 @@ fn serve_requests(
     Ok(())
 }
 
-fn handle(root: &Path, session: &mut Session, mut conn: UnixStream) {
-    let timeout = Some(Duration::from_secs(5));
-    if conn.set_read_timeout(timeout).is_ok()
-        && conn.set_write_timeout(timeout).is_ok()
-        && serve_requests(root, session, &conn, &conn).is_err()
-    {
-        let _ = writeln!(conn, "{}", denied());
+pub const IO_SECONDS: u64 = 5;
+
+fn handle(root: &Path, session: &mut Session, conn: UnixStream) {
+    let conn = io_budget::Budget::new(conn, IO_SECONDS);
+    if serve_requests(root, session, &conn, &conn).is_err() {
+        let _ = writeln!(&conn, "{}", denied());
     }
     if let Some(store) = &mut session.store {
         store.actor.clear();

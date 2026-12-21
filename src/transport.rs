@@ -86,7 +86,10 @@ fn worker(root: &Path) -> Result<()> {
     }
 }
 
-fn request(root: &Path, stream: &mut StreamOwned<ServerConnection, TcpStream>) -> Result<String> {
+fn request(
+    root: &Path,
+    stream: &mut StreamOwned<ServerConnection, &io_budget::Budget<TcpStream>>,
+) -> Result<String> {
     let mut data = Vec::new();
     let mut buf = [0; 4096];
     let (start, len, check) = loop {
@@ -195,10 +198,10 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
             continue;
         }
         let root = root.clone();
-        tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
-        let mut stream = StreamOwned::new(ServerConnection::new(config.clone())?, tcp);
+        let connection = ServerConnection::new(config.clone())?;
         std::thread::spawn(move || {
+            let tcp = io_budget::Budget::new(tcp, 8);
+            let mut stream = StreamOwned::new(connection, &tcp);
             let (code, body) = match request(&root, &mut stream) {
                 Ok(s) => ("200 OK", s),
                 Err(_) => ("403 Forbidden", String::new()),

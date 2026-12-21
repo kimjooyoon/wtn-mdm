@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory() as d:
      c.sendall(len(data).to_bytes(4,'big')+data)
     return json.load(c.makefile('rb'))
   auth=rpc(dict(op='discover'),legacy=True)['auth']
+  assert auth['preferred_socket']['connection_io_seconds']==5
   assert auth['preferred_socket']['max_bytes']==1048576
   assert rpc(dict(op='discover'))['auth']==auth
   request=sign(op='observe',pin=pin)
