@@ -3,39 +3,109 @@ use std::collections::HashSet;
 
 pub const LIMIT: usize = 256;
 
-fn inspect(d: &mut Device, refresh: bool, t: u64) -> Result<Value> {
-    let mut changed = false;
-    let mut status = if d.phase != "active" {
-        "inactive"
-    } else if d.expires <= t {
-        "expired"
-    } else if d.posture_until > t {
-        "current"
-    } else if d.queue.iter().any(|j| j.request == "SecurityInfo") {
-        "pending"
-    } else if d.queue.len() >= 32 {
-        "full"
-    } else if d
-        .results
-        .iter()
-        .rev()
-        .find(|r| r["request"] == "SecurityInfo")
-        .and_then(|r| r["at"].as_u64())
-        .is_some_and(|at| t.saturating_sub(at) < 900)
-    {
-        "cooldown"
-    } else {
-        "stale"
-    };
-    if refresh && status == "stale" {
-        let job = command(d, &json!({"request":"SecurityInfo"}))?;
-        d.queue.push(job);
-        changed = true;
-        status = "pending";
+#[derive(Serialize, Deserialize)]
+pub struct Snapshot {
+    phase: String,
+    revision: u64,
+    expires: u64,
+    posture_until: u64,
+    queued: usize,
+    pending: bool,
+    last_report: Option<u64>,
+}
+impl From<&Device> for Snapshot {
+    fn from(d: &Device) -> Self {
+        Self {
+            phase: d.phase.clone(),
+            revision: d.revision,
+            expires: d.expires,
+            posture_until: d.posture_until,
+            queued: d.queue.len(),
+            pending: d.queue.iter().any(|j| j.request == "SecurityInfo"),
+            last_report: d
+                .results
+                .iter()
+                .rev()
+                .find(|r| r["request"] == "SecurityInfo")
+                .and_then(|r| r["at"].as_u64()),
+        }
     }
-    Ok(
-        json!({"changed":changed,"status":status,"phase":d.phase,"expires":d.expires,"posture_until":d.posture_until,"queued":d.queue.len()}),
-    )
+}
+impl Snapshot {
+    pub fn save(&self, c: &rusqlite::Connection, pin: &str) -> Result<()> {
+        c.prepare_cached(
+            "INSERT OR REPLACE INTO fleet_v1 SELECT pin,rev,? FROM devices WHERE pin=? AND rev=?",
+        )?
+        .execute(rusqlite::params![
+            serde_json::to_vec(self)?,
+            pin,
+            self.revision as i64
+        ])?;
+        Ok(())
+    }
+    fn status(&self, t: u64) -> &'static str {
+        if self.phase != "active" {
+            "inactive"
+        } else if self.expires <= t {
+            "expired"
+        } else if self.posture_until > t {
+            "current"
+        } else if self.pending {
+            "pending"
+        } else if self.queued >= 32 {
+            "full"
+        } else if self
+            .last_report
+            .is_some_and(|at| t.saturating_sub(at) < 900)
+        {
+            "cooldown"
+        } else {
+            "stale"
+        }
+    }
+    fn response(&self, t: u64, changed: bool) -> Value {
+        json!({"changed":changed,"revision":self.revision,"status":self.status(t),"phase":self.phase,"expires":self.expires,"posture_until":self.posture_until,"queued":self.queued})
+    }
+}
+fn refresh_if_stale(d: &mut Device, t: u64) -> Result<Value> {
+    let mut snapshot = Snapshot::from(&*d);
+    let changed = snapshot.status(t) == "stale";
+    if changed {
+        d.queue
+            .push(command(d, &json!({"request":"SecurityInfo"}))?);
+        snapshot.pending = true;
+        snapshot.queued += 1;
+    }
+    Ok(snapshot.response(t, changed))
+}
+fn read<'a>(
+    store: &Store,
+    pin: &'a str,
+    refresh: bool,
+    missing: &mut Vec<(&'a str, Snapshot)>,
+) -> Result<Value> {
+    let (snap, legacy) = {
+        let mut query=store.db.prepare_cached("SELECT coalesce(f.body,d.body),f.rev IS NULL FROM devices d LEFT JOIN fleet_v1 f ON f.pin=d.pin AND f.rev=d.rev WHERE d.pin=?")?;
+        let mut rows = query.query([pin])?;
+        let row = rows.next()?.context("unknown identity")?;
+        let bytes = row.get_ref(0)?.as_blob()?;
+        let legacy = row.get::<_, bool>(1)?;
+        let snap = if legacy {
+            Snapshot::from(&serde_json::from_slice::<Device>(bytes)?)
+        } else {
+            serde_json::from_slice::<Snapshot>(bytes)?
+        };
+        (snap, legacy)
+    };
+    let t = now()?;
+    if refresh && snap.status(t) == "stale" {
+        return state(store, pin, |d| refresh_if_stale(d, now()?), None);
+    }
+    let result = snap.response(t, false);
+    if legacy {
+        missing.push((pin, snap));
+    }
+    Ok(result)
 }
 
 pub fn run(root: &Store, r: &Value, refresh: bool) -> Result<Value> {
@@ -52,9 +122,10 @@ pub fn run(root: &Store, r: &Value, refresh: bool) -> Result<Value> {
     let mut stale = Vec::new();
     let mut changed = 0;
     let mut errors = 0;
+    let mut missing = vec![];
     for p in pins {
         let pin = p.as_str().unwrap();
-        match state(root, pin, |d| inspect(d, refresh, now()?), None) {
+        match read(root, pin, refresh, &mut missing) {
             Ok(v) => {
                 if v["status"] == "stale" {
                     stale.push(p);
@@ -77,6 +148,13 @@ pub fn run(root: &Store, r: &Value, refresh: bool) -> Result<Value> {
                 rows.push(json!(["unavailable", null, null, null, null, null, null]));
             }
         }
+    }
+    if !missing.is_empty() {
+        let tx = root.db.unchecked_transaction()?;
+        for (pin, snapshot) in missing {
+            snapshot.save(&tx, pin)?;
+        }
+        tx.commit()?;
     }
     let mut links = json!({"observe":{"op":"fleet","pins":pins}});
     if !stale.is_empty() {
@@ -139,18 +217,77 @@ fn refresh_bounds() -> Result<()> {
     )?;
     d.phase = "active".into();
     d.posture_until = t + 1;
-    assert_eq!(inspect(&mut d, true, t)?["status"], "current");
+    assert_eq!(refresh_if_stale(&mut d, t)?["status"], "current");
     d.results
         .push(json!({"request":"SecurityInfo","status":"Error","at":t}));
-    assert_eq!(inspect(&mut d, true, t + 899)?["status"], "cooldown");
-    assert_eq!(inspect(&mut d, true, t + 900)?["changed"], true);
+    assert_eq!(refresh_if_stale(&mut d, t + 899)?["status"], "cooldown");
+    assert_eq!(refresh_if_stale(&mut d, t + 900)?["changed"], true);
     d.queue.clear();
     for _ in 0..32 {
         d.queue
             .push(command(&d, &json!({"request":"DeviceInformation"}))?);
     }
-    assert_eq!(inspect(&mut d, true, t + 901)?["status"], "full");
-    assert_eq!(inspect(&mut d, true, t + 3600)?["status"], "expired");
+    assert_eq!(refresh_if_stale(&mut d, t + 901)?["status"], "full");
+    assert_eq!(refresh_if_stale(&mut d, t + 3600)?["status"], "expired");
     assert_eq!(d.queue.len(), 32);
+    Ok(())
+}
+
+#[test]
+fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        path.join("access.json"),
+        br#"{"organization":"mdm.org","department":"eng"}"#,
+    )?;
+    let a = Store::open(path)?;
+    let b = Store::open(path)?;
+    let pin = "a".repeat(64);
+    let mut d = enrollment(
+        &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+3600}),
+    )?;
+    d.phase = "active".into();
+    d.results
+        .push(json!({"request":"SecurityInfo","at":now()?,"plist":"private"}));
+    a.db.execute(
+        "INSERT INTO devices VALUES(?,1,?)",
+        rusqlite::params![pin, serde_json::to_vec(&d)?],
+    )?;
+    let mut missing = vec![];
+    assert_eq!(read(&a, &pin, false, &mut missing)?["status"], "cooldown");
+    assert_eq!(missing.len(), 1);
+    b.db.execute_batch(
+        "CREATE TRIGGER abort_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'fault'); END",
+    )?;
+    let revoke = json!({"op":"revoke","pin":pin});
+    assert!(agent(&b, &revoke).is_err());
+    assert_eq!(a.load(&pin)?.unwrap().phase, "active");
+    b.db.execute_batch("DROP TRIGGER abort_audit")?;
+    agent(&b, &revoke)?;
+    missing[0].1.save(&a.db, &pin)?;
+    let fleet = json!({"op":"fleet","pins":[pin]});
+    let view = agent(&a, &fleet)?;
+    assert_eq!(view["rows"][0][0], "inactive");
+    assert_eq!(view["rows"][0][2], 2);
+    let stored: Vec<u8> =
+        a.db.query_row("SELECT body FROM fleet_v1", [], |r| r.get(0))?;
+    assert!(!String::from_utf8(stored)?.contains("private"));
+    d.revision = 3;
+    d.results.clear();
+    b.db.execute(
+        "UPDATE devices SET rev=3,body=? WHERE pin=?",
+        rusqlite::params![serde_json::to_vec(&d)?, pin],
+    )?;
+    let view = agent(&a, &fleet)?;
+    assert_eq!(view["rows"][0][0], "stale");
+    assert_eq!(view["rows"][0][2], 3);
+    b.db.execute("DELETE FROM devices WHERE pin=?", [pin])?;
+    assert_eq!(agent(&a, &fleet)?["errors"], 1);
+    assert_eq!(
+        a.db.query_row("SELECT count(*) FROM fleet_v1", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
     Ok(())
 }

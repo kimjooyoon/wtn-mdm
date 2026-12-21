@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 pub struct Store {
     pub db: Connection,
     pub actor: String,
@@ -28,6 +28,9 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS scope(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT,dept TEXT);
  CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY,rev INTEGER,body BLOB);
+ CREATE TABLE IF NOT EXISTS fleet_v1(pin TEXT PRIMARY KEY,rev INTEGER,body BLOB) WITHOUT ROWID;
+ CREATE TRIGGER IF NOT EXISTS fleet_invalidate AFTER UPDATE ON devices BEGIN DELETE FROM fleet_v1 WHERE pin=OLD.pin; END;
+ CREATE TRIGGER IF NOT EXISTS fleet_remove AFTER DELETE ON devices BEGIN DELETE FROM fleet_v1 WHERE pin=OLD.pin; END;
  CREATE TABLE IF NOT EXISTS invites(cn TEXT PRIMARY KEY,until INTEGER,body BLOB);
  CREATE TABLE IF NOT EXISTS nonces(actor TEXT,nonce TEXT,until INTEGER,PRIMARY KEY(actor,nonce));
  CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,at INTEGER,actor TEXT,op TEXT,pin TEXT,rev INTEGER,detail TEXT);
@@ -97,13 +100,14 @@ impl Store {
     }
     pub fn load(&self, pin: &str) -> Result<Option<Device>> {
         ensure!(valid_pin(pin), "invalid pin");
-        let raw = self
+        let mut q = self
             .db
-            .query_row("SELECT body FROM devices WHERE pin=?", [pin], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .optional()?;
-        Ok(raw.map(|b| serde_json::from_slice(&b)).transpose()?)
+            .prepare_cached("SELECT body FROM devices WHERE pin=?")?;
+        let mut rows = q.query([pin])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(row.get_ref(0)?.as_blob()?)?))
     }
     fn write(&self, c: &Connection, pin: &str, d: &Device, detail: &str) -> Result<()> {
         ensure!(valid_pin(pin), "invalid pin");
@@ -120,6 +124,7 @@ impl Store {
                 "revision conflict"
             );
         }
+        fleet::Snapshot::from(d).save(c, pin)?;
         if d.queue.is_empty() {
             c.execute("DELETE FROM pushes WHERE pin=?", [pin])?;
         }
