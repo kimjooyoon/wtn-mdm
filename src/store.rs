@@ -11,10 +11,12 @@ pub struct Store {
 }
 impl Store {
     fn private(root: &Path) -> Result<()> {
-        let m = fs::symlink_metadata(root)?;
+        let m =
+            fs::symlink_metadata(root).map_err(|e| anyhow::anyhow!("{}: {e}", root.display()))?;
         ensure!(
             m.is_dir() && m.permissions().mode() & 0o077 == 0,
-            "private state directory required"
+            "{}: directory with mode&077=0 required",
+            root.display()
         );
         Ok(())
     }
@@ -25,7 +27,7 @@ impl Store {
             file.is_file()
                 && file.mode() & 0o777 == 0o600
                 && (file.dev(), file.ino()) == self.identity,
-            "database changed"
+            "mdm.db: not the opened 0600 regular file"
         );
         Self::check_scope(&self.db, &self.org, &self.department)
     }
@@ -38,7 +40,7 @@ impl Store {
         Self::private(root)?;
         ensure!(
             fs::read(root.join("access.json"))? == snapshot,
-            "policy changed"
+            "access.json: changed"
         );
         Self::open_database(root, cfg)
     }
@@ -89,7 +91,7 @@ impl Store {
         ensure!(
             db.prepare_cached("SELECT org=?1 AND dept=?2 FROM scope")?
                 .query_row(params![org, department], |r| r.get::<_, bool>(0))?,
-            "scope mismatch"
+            "access.json: organization/department differ from mdm.db"
         );
         Ok(())
     }
@@ -107,7 +109,9 @@ impl Store {
     }
     pub fn history(&self, r: &Value) -> Result<Value> {
         let after = r.get("after").map_or(Ok(0), |v| {
-            v.as_i64().filter(|n| *n >= 0).context("invalid cursor")
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .context("after: integer >=0 required")
         })?;
         let mut q = self.db.prepare(
             "SELECT seq,at,actor,op,pin,rev,detail FROM audit WHERE seq>? ORDER BY seq LIMIT 256",
@@ -131,7 +135,7 @@ impl Store {
         )
     }
     pub fn load(&self, pin: &str) -> Result<Option<Device>> {
-        ensure!(valid_pin(pin), "invalid pin");
+        ensure!(valid_pin(pin), "pin: 64 lowercase hex required");
         let mut q = self
             .db
             .prepare_cached("SELECT body FROM devices WHERE pin=?")?;
@@ -142,17 +146,17 @@ impl Store {
         Ok(Some(serde_json::from_slice(row.get_ref(0)?.as_blob()?)?))
     }
     pub(crate) fn write(&self, c: &Connection, pin: &str, d: &Device, detail: &str) -> Result<()> {
-        ensure!(valid_pin(pin), "invalid pin");
+        ensure!(valid_pin(pin), "pin: 64 lowercase hex required");
         let raw = serde_json::to_vec(d)?;
         if d.revision == 1 {
             c.execute("INSERT INTO devices VALUES(?,1,?)", params![pin, raw])
-                .context("existing or revoked identity")?;
+                .context("pin: existing or revoked")?;
         } else {
             ensure!(
                 c.prepare_cached("UPDATE devices SET rev=?,body=? WHERE pin=? AND rev=?")?
                     .execute(params![d.revision as i64, raw, pin, d.revision as i64 - 1])?
                     == 1,
-                "revision conflict"
+                "revision: conflict"
             );
         }
         if raw.len() >= fleet::MIN_BYTES {
@@ -165,10 +169,10 @@ impl Store {
     }
     pub fn rotate(&self, pin: &str, r: &Value) -> Result<Value> {
         let next = field(r, "next_pin")?;
-        let mut old = self.load(pin)?.context("unknown device")?;
+        let mut old = self.load(pin)?.context("pin: unknown")?;
         ensure!(
             old.phase == "active" && old.expires > now()?,
-            "inactive identity"
+            "pin: device not active or expired"
         );
         let new = enrollment(
             &json!({"udid":old.udid,"topic":old.topic,"origin":old.origin,"expires":r["expires"]}),
@@ -235,7 +239,7 @@ pub fn state(
         tx.commit()?;
         return Ok(json!({"phase":"enrolled","_links":{"observe":{"op":"observe","pin":pin}}}));
     }
-    let mut d = store.load(pin)?.context("unknown identity")?;
+    let mut d = store.load(pin)?.context("pin: unknown")?;
     let mut result = action(&mut d)?;
     if result["changed"] == true {
         d.revision += 1;

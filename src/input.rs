@@ -22,7 +22,10 @@ impl<'de> Visitor<'de> for Unique {
                 serde_json::map::Entry::Vacant(slot) => {
                     slot.insert(m.next_value_seed(Unique)?);
                 }
-                _ => return Err(M::Error::custom("duplicate JSON field")),
+                serde_json::map::Entry::Occupied(slot) => {
+                    let name: String = slot.key().chars().take(64).collect();
+                    return Err(M::Error::custom(format!("duplicate JSON field {name:?}")));
+                }
             }
         }
         Ok(Value::Object(object))

@@ -5,6 +5,9 @@ edition="2024"
 license="MIT"
 publish=false
 
+[workspace]
+members=["tools"]
+
 [dependencies]
 anyhow="1"
 serde={version="1",features=["derive"]}
@@ -20,3 +23,13 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "http2", "rustls"] }
 ed25519-dalek = "3.0.0"
 x509-parser = "0.18.1"
+
+[profile.release]
+overflow-checks=true
+
+[dev-dependencies]
+aws-lc-rs={version="1",default-features=false,features=["aws-lc-sys"]}
+h2="0.4"
+http="1"
+tokio={version="1",features=["rt","net","time"]}
+tokio-rustls={version="0.26",default-features=false,features=["aws_lc_rs","tls12"]}

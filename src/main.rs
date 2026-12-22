@@ -32,12 +32,12 @@ fn id() -> String {
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
         .filter(|s| !s.is_empty() && s.len() <= 512)
-        .context("missing field")
+        .with_context(|| format!("{k}: string 1..512 bytes required"))
 }
 fn text<'a>(v: &'a Dictionary, k: &str) -> Result<&'a str> {
     v.get(k)
         .and_then(Plist::as_string)
-        .context("missing plist field")
+        .with_context(|| format!("plist.{k}: string required"))
 }
 fn xml(p: &Plist) -> Result<String> {
     let mut data = vec![];
@@ -49,15 +49,15 @@ fn valid_pin(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-fn https(s: &str) -> Result<url::Url> {
-    let u = url::Url::parse(s)?;
+fn https(name: &str, s: &str) -> Result<url::Url> {
+    let u = url::Url::parse(s).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
     ensure!(
         u.scheme() == "https"
             && u.username().is_empty()
             && u.password().is_none()
             && u.host().is_some()
             && u.fragment().is_none(),
-        "HTTPS required"
+        "{name}: https URL without userinfo or fragment required"
     );
     Ok(u)
 }
@@ -92,14 +92,19 @@ fn enrollment(r: &Value) -> Result<Device> {
             && topic
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
-        "invalid topic"
+        "topic: com.apple.mgmt.[A-Za-z0-9.-]* required"
     );
-    let expires = r["expires"].as_u64().context("missing lease")?;
-    ensure!(expires > now()?, "expired");
+    let expires = r["expires"]
+        .as_u64()
+        .context("expires: unix seconds required")?;
+    let t = now()?;
+    ensure!(expires > t, "expires: must exceed {t}");
     Ok(Device {
         udid: field(r, "udid")?.into(),
         topic: topic.into(),
-        origin: https(field(r, "origin")?)?.origin().ascii_serialization(),
+        origin: https("origin", field(r, "origin")?)?
+            .origin()
+            .ascii_serialization(),
         expires,
         phase: "enrolled".into(),
         token: String::new(),
@@ -132,16 +137,18 @@ fn command(d: &Device, r: &Value) -> Result<Job> {
         "InstallProfile" => {
             let raw = field_profile(r)?;
             let profile = Plist::from_reader_xml(raw.as_bytes())?;
-            let p = profile.as_dictionary().context("profile")?;
+            let p = profile
+                .as_dictionary()
+                .context("profile: plist dictionary required")?;
             ensure!(
                 text(p, "PayloadType")? == "Configuration"
                     && text(p, "PayloadIdentifier")?.starts_with("io.wtn."),
-                "profile scope"
+                "profile: PayloadType=Configuration, PayloadIdentifier=io.wtn.* required"
             );
             let list = p
                 .get("PayloadContent")
                 .and_then(Plist::as_array)
-                .context("content")?;
+                .context("profile.PayloadContent: array required")?;
             ensure!(
                 !list.is_empty()
                     && list.iter().all(|v| v
@@ -154,24 +161,27 @@ fn command(d: &Device, r: &Value) -> Result<Job> {
                                 | "com.apple.security.scep"
                                 | "com.apple.security.pkcs1"
                         ))),
-                "unsupported payload"
+                "profile.PayloadContent: 1+ of com.apple.{{vpn.managed,ManagedClient.preferences,security.scep,security.pkcs1}}"
             );
             fields.insert("Payload".into(), Plist::Data(raw.as_bytes().to_vec()));
         }
         "RemoveProfile" => {
             let name = field(r, "identifier")?;
-            ensure!(name.starts_with("io.wtn."), "profile scope");
+            ensure!(name.starts_with("io.wtn."), "identifier: io.wtn.* required");
             fields.insert("Identifier".into(), name.into());
         }
         "InstallApplication" => {
             let url = field(r, "manifest")?;
             ensure!(
-                https(url)?.origin().ascii_serialization() == d.origin,
-                "unapproved origin"
+                https("manifest", url)?.origin().ascii_serialization() == d.origin,
+                "manifest: origin must be {}",
+                d.origin
             );
             fields.insert("ManifestURL".into(), url.into());
         }
-        _ => bail!("unavailable command"),
+        _ => bail!(
+            "request: DeviceInformation|SecurityInfo|InstallProfile|RemoveProfile|InstallApplication"
+        ),
     }
     let key = hash(xml(&body)?.as_bytes());
     let uuid = id();
@@ -189,7 +199,7 @@ fn field_profile(r: &Value) -> Result<&str> {
     r["profile"]
         .as_str()
         .filter(|s| s.len() <= 131072)
-        .context("profile XML required")
+        .context("profile: XML string <=131072 bytes required")
 }
 impl Device {
     fn close(&mut self) {
@@ -434,13 +444,16 @@ fn agent(root: &Store, r: &Value) -> Result<Value> {
                     }
                 }
                 "queue" | "push" => {
-                    ensure!(d.phase == "active" && d.expires > now()?, "device denied");
+                    ensure!(
+                        d.phase == "active" && d.expires > now()?,
+                        "pin: device not active or expired"
+                    );
                     if op == "queue" {
                         let job = command(d, r)?;
                         if let Some(old) = d.queue.iter().find(|j| j.key == job.key) {
                             result["uuid"] = json!(old.uuid);
                         } else {
-                            ensure!(d.queue.len() < 32, "queue full");
+                            ensure!(d.queue.len() < 32, "queue: max 32");
                             result["uuid"] = json!(job.uuid);
                             result["detail"] = json!(format!("{} {}", job.request, job.uuid));
                             d.queue.push(job);
@@ -449,14 +462,14 @@ fn agent(root: &Store, r: &Value) -> Result<Value> {
                     } else {
                         ensure!(
                             !d.queue.is_empty() && now()?.saturating_sub(d.last_push) >= 30,
-                            "no work or throttled"
+                            "push: queue empty or <30s since last"
                         );
                         result["status"] = json!("scheduled");
                         d.last_push = now()?;
                         result["changed"] = json!(true);
                     }
                 }
-                _ => bail!("unknown action"),
+                _ => bail!("op: unknown"),
             }
             result["_links"] = links(d, pin, now()?);
             Ok(result)
@@ -474,7 +487,7 @@ fn run() -> Result<Value> {
         [dir] => {
             let mut b = Vec::new();
             std::io::stdin().take(MAX as u64 + 1).read_to_end(&mut b)?;
-            ensure!(b.len() <= MAX, "oversized request");
+            ensure!(b.len() <= MAX, "request: max {MAX} bytes");
             auth::dispatch(Path::new(dir), &input::parse(&b)?)
         }
         [dir, verb, addr] if verb == "serve" => transport::serve(Path::new(dir), addr, None),

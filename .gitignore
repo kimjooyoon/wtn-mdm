@@ -12,3 +12,7 @@
 *.db-*
 *.sock
 access.json
+/.tools
+/.worktrees/
+/.claude/worktrees/
+.DS_Store

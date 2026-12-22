@@ -1,16 +1,18 @@
 use super::*;
 
 pub fn generate(r: &Value) -> Result<Value> {
-    let origin = https(field(r, "origin")?)?.origin().ascii_serialization();
+    let origin = https("origin", field(r, "origin")?)?
+        .origin()
+        .ascii_serialization();
     let topic = field(r, "topic")?;
     ensure!(
         topic.starts_with("com.apple.mgmt.")
             && topic
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
-        "invalid topic"
+        "topic: com.apple.mgmt.[A-Za-z0-9.-]* required"
     );
-    let scep = https(field(r, "scep")?)?;
+    let scep = https("scep", field(r, "scep")?)?;
     let challenge = field(r, "challenge")?;
     let key = id();
     let mut identity = plist!({

@@ -85,7 +85,7 @@ fn refresh_if_stale(d: &mut Device, t: u64) -> Result<View> {
 fn read(store: &Store, pin: &str) -> Result<(Snapshot, usize, bool)> {
     let mut query=store.db.prepare_cached("SELECT coalesce(f.body,d.body),f.rev IS NULL,length(d.body) FROM devices d LEFT JOIN fleet_v1 f ON f.pin=d.pin AND f.rev=d.rev WHERE d.pin=?")?;
     let mut rows = query.query([pin])?;
-    let row = rows.next()?.context("unknown identity")?;
+    let row = rows.next()?.context("pin: unknown")?;
     let bytes = row.get_ref(0)?.as_blob()?;
     let original = row.get::<_, bool>(1)?;
     let snap = if original {
@@ -110,7 +110,7 @@ fn refresh_batch(
     for &(index, pin, _) in pending {
         let change = tx.savepoint()?;
         let refresh = || -> Result<View> {
-            let mut device = root.load(pin)?.context("unknown identity")?;
+            let mut device = root.load(pin)?.context("pin: unknown")?;
             let mut result = refresh_if_stale(&mut device, now()?)?;
             if result.changed {
                 device.revision += 1;
@@ -135,13 +135,13 @@ fn refresh_batch(
 }
 
 pub fn run(root: &Store, r: &Value, refresh: bool) -> Result<Value> {
-    let pins = r["pins"].as_array().context("pins required")?;
-    ensure!((1..=LIMIT).contains(&pins.len()), "invalid fleet size");
+    let pins = r["pins"].as_array().context("pins: array required")?;
+    ensure!((1..=LIMIT).contains(&pins.len()), "pins: 1..{LIMIT} items");
     let mut seen = HashSet::with_capacity(pins.len());
-    for p in pins {
+    for (i, p) in pins.iter().enumerate() {
         ensure!(
             p.as_str().is_some_and(|s| valid_pin(s) && seen.insert(s)),
-            "invalid or duplicate pin"
+            "pins[{i}]: unique 64 lowercase hex required"
         );
     }
     let mut views = Vec::with_capacity(pins.len());

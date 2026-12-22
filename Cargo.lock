@@ -409,6 +409,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "formal"
+version = "0.1.0"
+source = "git+https://github.com/kimjooyoon/formal#87eac2748df9d883b5b49de91fca0adb6d02aa91"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1668,6 +1677,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tools"
+version = "0.1.0"
+dependencies = [
+ "formal",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2012,7 +2028,10 @@ name = "wtn-mdm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "ed25519-dalek",
+ "h2",
+ "http",
  "httparse",
  "plist",
  "reqwest",
@@ -2022,6 +2041,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "x509-parser",

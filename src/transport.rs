@@ -14,7 +14,7 @@ fn client(root: &Path) -> Result<reqwest::blocking::ClientBuilder> {
     let key = root.join("apns.key");
     ensure!(
         fs::symlink_metadata(&key)?.permissions().mode() & 0o077 == 0,
-        "unsafe APNs key"
+        "apns.key: mode&077=0 required"
     );
     let mut pem = fs::read(root.join("apns.pem"))?;
     pem.push(b'\n');
@@ -151,20 +151,26 @@ fn request(
 pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
     ensure!(
         fs::symlink_metadata(root)?.permissions().mode() & 0o077 == 0,
-        "private root required"
+        "{}: mode&077=0 required",
+        root.display()
     );
+    let pem = |name: &str| -> Result<Vec<CertificateDer<'static>>> {
+        CertificateDer::pem_file_iter(root.join(name))
+            .and_then(Iterator::collect)
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))
+    };
     let mut trust = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(root.join("ca.pem"))? {
-        trust.add(cert?)?;
+    for cert in pem("ca.pem")? {
+        trust.add(cert).context("ca.pem: invalid trust anchor")?;
     }
     let verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(trust),
         Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()?;
-    let certs =
-        CertificateDer::pem_file_iter(root.join("server.pem"))?.collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(root.join("server.key"))?;
+    let certs = pem("server.pem")?;
+    let key = PrivateKeyDer::from_pem_file(root.join("server.key"))
+        .map_err(|e| anyhow::anyhow!("server.key: {e}"))?;
     let mut tls = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -174,7 +180,7 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
     tls.send_tls13_tickets = 0;
     let config = Arc::new(tls);
     Store::open(root)?;
-    let listener = TcpListener::bind(addr)?;
+    let listener = TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("BIND {addr}: {e}"))?;
     if let Some(path) = socket {
         auth::listen(root, path)?;
     }
@@ -266,17 +272,126 @@ fn push_does_not_lock_devices_or_resurrect_revoked_jobs() -> Result<()> {
     Ok(())
 }
 
+/// CA, server and APNs client certificates in a 0700 directory.
+#[cfg(test)]
+fn fixture() -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let openssl = |args: &str| -> Result<()> {
+        let out = std::process::Command::new("openssl")
+            .args(args.split(' '))
+            .current_dir(dir.path())
+            .output()?;
+        ensure!(out.status.success(), "openssl {args}");
+        Ok(())
+    };
+    for name in ["ca", "server", "apns"] {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join(format!("{name}.key")))?;
+    }
+    openssl(
+        "req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign",
+    )?;
+    for (name, usage) in [("server", "serverAuth"), ("apns", "clientAuth")] {
+        openssl(&format!(
+            "req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={name}"
+        ))?;
+        fs::write(
+            dir.path().join("ext"),
+            format!(
+                "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage={usage}\n"
+            ),
+        )?;
+        openssl(&format!(
+            "x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out {name}.pem -days 1 -extfile ext"
+        ))?;
+    }
+    Ok(dir)
+}
+
+/// Loopback APNs: one TLS connection, client certificate required, two pushes.
+#[cfg(test)]
+async fn apns(listener: tokio::net::TcpListener, config: Arc<ServerConfig>) -> Result<usize> {
+    let tls = tokio_rustls::TlsAcceptor::from(config)
+        .accept(listener.accept().await?.0)
+        .await?;
+    drop(listener);
+    ensure!(tls.get_ref().1.alpn_protocol() == Some(b"h2"), "alpn");
+    ensure!(tls.get_ref().1.peer_certificates().is_some(), "client cert");
+    let mut connection = h2::server::handshake(tls).await?;
+    let mut streams = Vec::new();
+    while let Some(next) = connection.accept().await {
+        let (request, mut respond) = next?;
+        let n = streams.len() + 1;
+        streams.push(tokio::spawn(async move {
+            let (head, mut body) = request.into_parts();
+            assert_eq!(head.headers["apns-push-type"], "mdm");
+            assert_eq!(head.headers["apns-topic"], "com.apple.mgmt.test");
+            assert_eq!(head.uri.path(), format!("/3/device/{n:064x}"));
+            let mut data = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                data.extend_from_slice(&chunk);
+            }
+            assert_eq!(
+                serde_json::from_slice::<Value>(&data).unwrap(),
+                json!({"mdm":format!("fixture{n}")})
+            );
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+        }));
+    }
+    let count = streams.len();
+    for stream in streams {
+        stream.await?;
+    }
+    Ok(count)
+}
+
 #[test]
-#[ignore = "requires loopback HTTP/2 fixture"]
 fn pooled_h2() -> Result<()> {
-    let root = std::path::PathBuf::from(env::var("WTN_FIXTURE")?);
+    let dir = fixture()?;
+    let root = dir.path();
+    let pem =
+        |name: &str| CertificateDer::pem_file_iter(root.join(name))?.collect::<Result<Vec<_>, _>>();
+    let mut trust = RootCertStore::empty();
+    for cert in pem("ca.pem")? {
+        trust.add(cert)?;
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(trust), provider.clone()).build()?;
+    let mut tls = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            pem("server.pem")?,
+            PrivateKeyDer::from_pem_file(root.join("server.key"))?,
+        )?;
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let socket = TcpListener::bind("127.0.0.1:0")?;
+    socket.set_nonblocking(true)?;
+    let addr = socket.local_addr()?;
+    let server = std::thread::spawn(move || -> Result<usize> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(socket)?;
+                tokio::time::timeout(Duration::from_secs(20), apns(listener, Arc::new(tls))).await?
+            })
+    });
     let ca = reqwest::Certificate::from_pem(&fs::read(root.join("ca.pem"))?)?;
-    let http = client(&root)?.tls_certs_only([ca]).build()?;
+    let http = client(root)?.tls_certs_only([ca]).build()?;
     let mut d = enrollment(
         &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+900}),
     )?;
-    let addr: std::net::SocketAddr = env::var("WTN_LOOPBACK")?.parse()?;
-    ensure!(addr.ip().is_loopback(), "loopback required");
     for i in 1..=2 {
         d.token = format!("{i:064x}");
         d.magic = format!("fixture{i}");
@@ -285,5 +400,7 @@ fn pooled_h2() -> Result<()> {
             "HTTP/2 notification rejected"
         );
     }
+    drop(http);
+    assert_eq!(server.join().unwrap()?, 2);
     Ok(())
 }

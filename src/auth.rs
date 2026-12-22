@@ -3,11 +3,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
-    ensure!(s.len() == N * 2 && s.is_ascii(), "invalid hex");
+fn bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N]> {
+    let bad = || anyhow::anyhow!("{name}: {} hex chars required", N * 2);
+    ensure!(s.len() == N * 2 && s.is_ascii(), bad());
     let mut b = [0; N];
     for (i, out) in b.iter_mut().enumerate() {
-        *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)?;
+        *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
     }
     Ok(b)
 }
@@ -19,10 +20,13 @@ fn recheck(
 ) -> Result<u64> {
     ensure!(
         fs::read(root.join("access.json"))? == snapshot,
-        "policy changed"
+        "access.json: changed"
     );
     let t = clock()?;
-    ensure!(until > t && until - t <= 60, "denied");
+    ensure!(
+        until > t && until - t <= 60,
+        "until: must be in ({t}, {t}+60]"
+    );
     Ok(t)
 }
 
@@ -47,7 +51,7 @@ fn reserve_nonce(
         .execute([t])?;
     tx.prepare_cached("INSERT INTO nonces VALUES(?,?,?)")?
         .execute(rusqlite::params![actor, nonce, until])
-        .context("replay")?;
+        .context("nonce: replay")?;
     Ok(())
 }
 
@@ -67,10 +71,10 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
     }
     let raw = envelope["payload"]
         .as_str()
-        .context("signed payload required")?;
+        .context("payload: string required")?;
     let r: Value = input::parse(raw.as_bytes())?;
     let actor = field(&r, "agent")?;
-    let snapshot = fs::read(root.join("access.json"))?;
+    let snapshot = read_file(root, "access.json")?;
     let temporary;
     let (snapshot, cfg) = match &session.policy {
         Some(pair) if pair.0 == snapshot => pair,
@@ -86,41 +90,54 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
         }
     };
     let policy = &cfg["agents"][actor];
-    let key = VerifyingKey::from_bytes(&bytes(field(policy, "public_key")?)?)?;
-    key.verify_strict(
-        raw.as_bytes(),
-        &Signature::from_bytes(&bytes(field(envelope, "signature")?)?),
-    )?;
+    ensure!(policy.is_object(), "agent: not in access.json agents");
+    let key = bytes("public_key", field(policy, "public_key")?)?;
+    let signature = bytes("signature", field(envelope, "signature")?)?;
+    VerifyingKey::from_bytes(&key)
+        .map_err(|_| anyhow::anyhow!("public_key: invalid Ed25519 key"))?
+        .verify_strict(raw.as_bytes(), &Signature::from_bytes(&signature))
+        .map_err(|_| anyhow::anyhow!("signature: verification failed"))?;
     let op = field(&r, "op")?;
     let nonce = field(&r, "nonce")?;
     let t = now()?;
-    let until = r["until"].as_u64().context("expiration required")?;
+    let until = r["until"]
+        .as_u64()
+        .context("until: unix seconds required")?;
     let store = match &mut session.store {
         Some(store) => store,
         None => session
             .store
             .insert(Store::open_agent(root, snapshot, cfg)?),
     };
+    ensure!(r["domain"] == "wtn-mdm/v1", "domain: must be wtn-mdm/v1");
     ensure!(
-        r["domain"] == "wtn-mdm/v1"
-            && r["organization"] == store.org
-            && r["department"] == store.department
-            && r["organization"] == cfg["organization"]
-            && r["department"] == cfg["department"]
-            && until > t
-            && until <= t + 60
-            && policy["expires"].as_u64().is_some_and(|n| n >= until)
-            && policy["operations"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|v| v == op)),
-        "denied"
+        r["organization"] == store.org && r["organization"] == cfg["organization"],
+        "organization: mismatch"
+    );
+    ensure!(
+        r["department"] == store.department && r["department"] == cfg["department"],
+        "department: mismatch"
+    );
+    ensure!(
+        until > t && until <= t + 60,
+        "until: must be in ({t}, {t}+60]"
+    );
+    ensure!(
+        policy["expires"].as_u64().is_some_and(|n| n >= until),
+        "agents.{actor}.expires: below until"
+    );
+    ensure!(
+        policy["operations"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| v == op)),
+        "agents.{actor}.operations: op not listed"
     );
     if op == "queue" {
         ensure!(
             policy["commands"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(|v| v == &r["request"])),
-            "command denied"
+            "agents.{actor}.commands: request not listed"
         );
     }
     if op == "refresh_posture" {
@@ -128,7 +145,7 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
             policy["commands"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(|v| v == "SecurityInfo")),
-            "command denied"
+            "agents.{actor}.commands: SecurityInfo not listed"
         );
     }
     store.actor = format!("agent:{actor}");
@@ -165,6 +182,11 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
         });
     }
     Ok(reply)
+}
+
+fn read_file(root: &Path, name: &str) -> Result<Vec<u8>> {
+    let path = root.join(name);
+    fs::read(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
 pub const BATCH: u8 = 64;
