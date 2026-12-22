@@ -4,7 +4,7 @@ from h2.connection import H2Connection
 from h2.events import RequestReceived,DataReceived,StreamEnded
 with tempfile.TemporaryDirectory() as d:
  def crypto(s):
-  subprocess.run(['openssl',*s.split()],cwd=d,check=True,stderr=subprocess.DEVNULL)
+  subprocess.run(['openssl',*s.split()],cwd=d,umask=0o077,check=True,stderr=subprocess.DEVNULL)
  crypto('req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign')
  for name in ('server','apns'):
   crypto(f'req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={name}')
