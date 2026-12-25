@@ -411,7 +411,7 @@ dependencies = [
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#69ccc615a2d6270a832ba957a88fe28198384163"
+source = "git+https://github.com/kimjooyoon/formal#501fc2b5580021f95a412cfaa56f6392fd05d1d1"
 dependencies = [
  "serde",
  "serde_json",
