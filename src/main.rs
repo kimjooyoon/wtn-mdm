@@ -12,6 +12,7 @@ use std::{
 };
 use store::{Store, state};
 mod auth;
+mod door;
 mod input;
 mod io_budget;
 mod store;

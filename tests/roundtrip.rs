@@ -6,10 +6,11 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, FileTimes, Permissions},
     io::{BufRead, BufReader, Read, Write},
-    net::Shutdown,
+    net::{Shutdown, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -68,6 +69,49 @@ struct Fx {
 }
 
 impl Fx {
+    fn new(leaves: &[&str]) -> Fx {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("mdm");
+        fs::create_dir(&dir).unwrap();
+        chmod(&dir, 0o700);
+        let seed = [
+            uuid::Uuid::new_v4().into_bytes(),
+            uuid::Uuid::new_v4().into_bytes(),
+        ]
+        .concat();
+        let fx = Fx {
+            root,
+            dir,
+            key: Ed25519KeyPair::from_seed_unchecked(&seed).unwrap(),
+            port: 0,
+        };
+        fx.openssl("req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash");
+        for name in leaves {
+            fx.leaf(name, name);
+        }
+        fx.openssl("verify -x509_strict -CAfile ca.pem server.pem");
+        fx
+    }
+    fn serve(&mut self) -> Server {
+        let mut server = Server(
+            Command::new(EXE)
+                .args([".", "serve", "127.0.0.1:0", "agent.sock"])
+                .current_dir(&self.dir)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let ready = line(&mut BufReader::new(server.0.stdout.take().unwrap())).unwrap();
+        self.port = ready["address"]
+            .as_str()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        server
+    }
     fn openssl(&self, args: &str) {
         let out = Command::new("openssl")
             .args(args.split(' '))
@@ -218,28 +262,56 @@ fn update(token: &str, magic: &str) -> Plist {
     plist!({"MessageType":"TokenUpdate","Topic":TOPIC,"Token":(Plist::Data(token.as_bytes().to_vec())),"PushMagic":magic})
 }
 
+/// Connections that say nothing, or only begin a TLS record, neither keep devices out nor cost them their place.
+#[test]
+fn strangers_do_not_keep_devices_out() {
+    let mut fx = Fx::new(&["server", "device"]);
+    fs::write(
+        fx.access(),
+        r#"{"organization":"mdm.org","department":"eng","agents":{}}"#,
+    )
+    .unwrap();
+    let _server = fx.serve();
+    let address = ("127.0.0.1", fx.port);
+    let come = |says: &[u8]| {
+        let mut stranger = TcpStream::connect(address).unwrap();
+        stranger.write_all(says).unwrap();
+        stranger
+    };
+    let mut strangers: Vec<_> = (0..200)
+        .map(|n| come(if n % 2 == 0 { b"" } else { b"\x16\x03\x01" }))
+        .collect();
+    let is_over = AtomicBool::new(false);
+    let slowest = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_over.load(Relaxed) {
+                strangers.push(come(b""));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let asked = (0..5).map(|_| {
+            let start = Instant::now();
+            let hello = plist!({"MessageType":"Authenticate","Topic":TOPIC});
+            // The answer to a certificate that isn't enrolled: the device was heard.
+            let heard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fx.send(true, false, "device", hello)
+            }));
+            heard.map(|_| start.elapsed())
+        });
+        let asked: Vec<_> = asked.collect();
+        is_over.store(true, Relaxed);
+        asked
+            .into_iter()
+            .map(|heard| heard.expect("the device is heard"))
+            .max()
+    });
+    println!("the slowest answer to the device took {slowest:?}");
+    assert!(slowest < Some(Duration::from_secs(2)), "{slowest:?}");
+}
+
 #[test]
 fn roundtrip() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("mdm");
-    fs::create_dir(&dir).unwrap();
-    chmod(&dir, 0o700);
-    let seed = [
-        uuid::Uuid::new_v4().into_bytes(),
-        uuid::Uuid::new_v4().into_bytes(),
-    ]
-    .concat();
-    let mut fx = Fx {
-        root,
-        dir,
-        key: Ed25519KeyPair::from_seed_unchecked(&seed).unwrap(),
-        port: 0,
-    };
-    fx.openssl("req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash");
-    for name in ["server", "device", "unknown", "renewed"] {
-        fx.leaf(name, name);
-    }
-    fx.openssl("verify -x509_strict -CAfile ca.pem server.pem");
+    let mut fx = Fx::new(&["server", "device", "unknown", "renewed"]);
     let mut pin = fx.pin("device");
     let public = {
         use aws_lc_rs::signature::KeyPair;
@@ -337,23 +409,7 @@ fn roundtrip() {
     let observe = |fx: &Fx, pin: &str| fx.agent(pin, json!({"op":"observe"}), true);
     assert_eq!(keys(&observe(&fx, &pin)["_links"]), ["observe", "revoke"]);
 
-    let mut server = Server(
-        Command::new(EXE)
-            .args([".", "serve", "127.0.0.1:0", "agent.sock"])
-            .current_dir(&fx.dir)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let ready = line(&mut BufReader::new(server.0.stdout.take().unwrap())).unwrap();
-    fx.port = ready["address"]
-        .as_str()
-        .unwrap()
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let _server = fx.serve();
 
     // Agent socket: discovery, one request per connection, concurrency, batches.
     let discover = json!({"op":"discover"});

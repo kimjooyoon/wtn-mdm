@@ -88,7 +88,7 @@ fn worker(root: &Path) -> Result<()> {
 
 fn request(
     root: &Path,
-    stream: &mut StreamOwned<ServerConnection, &io_budget::Budget<TcpStream>>,
+    stream: &mut StreamOwned<ServerConnection, &io_budget::Budget<Arc<TcpStream>>>,
 ) -> Result<String> {
     let mut data = Vec::new();
     let mut buf = [0; 4096];
@@ -199,14 +199,18 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
     );
     std::io::stdout().flush()?;
     let root = Arc::new(root.to_owned());
+    let door = door::Door::default();
     for tcp in listener.incoming().flatten() {
-        if Arc::strong_count(&root) > 32 {
-            continue;
-        }
+        let Ok(peer) = tcp.peer_addr() else { continue };
         let root = root.clone();
-        let connection = ServerConnection::new(config.clone())?;
+        let mut connection = ServerConnection::new(config.clone())?;
+        let tcp = Arc::new(tcp);
+        let mut guest = door.enter(&tcp, peer.ip());
         std::thread::spawn(move || {
             let tcp = io_budget::Budget::new(tcp, 8);
+            if connection.complete_io(&mut &tcp).is_err() || !guest.admit() {
+                return;
+            }
             let mut stream = StreamOwned::new(connection, &tcp);
             let (code, body) = match request(&root, &mut stream) {
                 Ok(s) => ("200 OK", s),
