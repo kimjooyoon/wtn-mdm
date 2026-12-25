@@ -1,21 +1,24 @@
 name: protocol
-on: [push, pull_request]
+on:
+  push:
+    branches: [main, 'work/**']
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo run --locked --release -p tools -- setup
-      - run: cargo fmt --all --check
-      - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo formal attack
-      - run: cargo formal check --fresh
+      - uses: kimjooyoon/formal@510a12491e3df9f4783157e6e89fab620e09f3d0
   dependencies:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -23,10 +26,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          cargo install --locked --version 0.23.0 cargo-audit
-          cargo audit update-db
-          git -C "$HOME/.cargo/advisory-db" rev-parse HEAD
-          cargo audit --no-fetch --deny warnings --file "$GITHUB_WORKSPACE/Cargo.lock"
+      - uses: kimjooyoon/formal@510a12491e3df9f4783157e6e89fab620e09f3d0
+        with:
+          install: cargo-audit@0.23.0
+          run: |
+            cargo audit update-db
+            git -C "$HOME/.cargo/advisory-db" rev-parse HEAD
+            cargo audit --no-fetch --deny warnings --file Cargo.lock
