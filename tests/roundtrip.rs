@@ -1,5 +1,7 @@
 //! The built binary over its CLI, agent socket and device mTLS, with temporary keys on loopback.
-use aws_lc_rs::signature::Ed25519KeyPair;
+use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+#[path = "roundtrip/pq.rs"]
+mod pq;
 use plist::{Value as Plist, plist};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -64,7 +66,7 @@ impl Drop for Server {
 struct Fx {
     root: tempfile::TempDir,
     dir: PathBuf,
-    key: Ed25519KeyPair,
+    key: PqdsaKeyPair,
     port: u16,
 }
 
@@ -82,7 +84,7 @@ impl Fx {
         let fx = Fx {
             root,
             dir,
-            key: Ed25519KeyPair::from_seed_unchecked(&seed).unwrap(),
+            key: PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap(),
             port: 0,
         };
         fx.openssl("req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash");
@@ -159,11 +161,16 @@ impl Fx {
         rusqlite::Connection::open(self.dir.join("mdm.db")).unwrap()
     }
     fn sign_raw(&self, payload: String) -> Value {
-        let signature = hex(self.key.sign(payload.as_bytes()).as_ref());
+        let mut bytes = [0; 3309];
+        assert_eq!(
+            self.key.sign(payload.as_bytes(), &mut bytes).unwrap(),
+            bytes.len()
+        );
+        let signature = hex(&bytes);
         json!({"payload":payload,"signature":signature})
     }
     fn sign(&self, request: Value) -> Value {
-        let base = json!({"agent":"test","domain":"wtn-mdm/v1","organization":"mdm.org","department":"eng",
+        let base = json!({"agent":"test","domain":"wtn-mdm/v2","algorithm":"ML-DSA-65","organization":"mdm.org","department":"eng",
             "nonce":uuid::Uuid::new_v4().simple().to_string(),"until":now()+60});
         self.sign_raw(merge(base, request).to_string())
     }
@@ -330,7 +337,7 @@ fn roundtrip() {
         "invite",
         "profile",
     ];
-    let perms = json!({"public_key":public,"operations":ops,
+    let perms = json!({"public_key":public,"algorithm":"ML-DSA-65","operations":ops,
         "commands":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"],"expires":now()+600});
     let config = json!({"organization":"mdm.org","department":"eng","agents":{"test":perms}});
     fs::write(fx.access(), config.to_string()).unwrap();
@@ -339,6 +346,7 @@ fn roundtrip() {
     // Signature, uniqueness, replay and scope.
     fx.execute(&json!({"op":"observe","pin":pin}), false);
     let challenge = fx.sign(json!({"op":"audit"}));
+    pq::boundaries(&fx, &config, &challenge);
     let payload = challenge["payload"].as_str().unwrap();
     let ambiguous = fx.sign_raw(format!("{{\"op\":\"observe\",{}", &payload[1..]));
     let duplicate = |v: Value| {
@@ -414,6 +422,9 @@ fn roundtrip() {
     // Agent socket: discovery, one request per connection, concurrency, batches.
     let discover = json!({"op":"discover"});
     let auth = fx.exchange(discover.to_string().as_bytes(), true)["auth"].clone();
+    assert_eq!(auth["algorithm"], "ML-DSA-65");
+    assert_eq!(auth["domain"], "wtn-mdm/v2");
+    assert_eq!(auth["fallback"], false);
     assert_eq!(auth["preferred_socket"]["connection_io_seconds"], 5);
     assert_eq!(auth["preferred_socket"]["max_bytes"], 1048576);
     assert_eq!(fx.rpc(&discover)["auth"], auth);
