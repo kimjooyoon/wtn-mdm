@@ -12,7 +12,7 @@ use std::{
 };
 pub use tls::{KX, SUITE};
 
-fn client(root: &Path, mode: auth::Mode) -> Result<Option<reqwest::blocking::Client>> {
+fn client(root: &Path) -> Result<Option<reqwest::blocking::Client>> {
     if ["apns-ca.pem", "apns.pem", "apns.key"].iter().all(|name| {
         fs::symlink_metadata(root.join(name))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -20,10 +20,7 @@ fn client(root: &Path, mode: auth::Mode) -> Result<Option<reqwest::blocking::Cli
         return Ok(None);
     }
     let builder = reqwest::blocking::Client::builder();
-    let builder = match mode {
-        auth::Mode::Existing => builder.identity(tls::existing_push(root)?),
-        auth::Mode::Native => builder.tls_backend_preconfigured(tls::push(root)?),
-    };
+    let builder = builder.tls_backend_preconfigured(tls::push(root)?);
     Ok(Some(
         builder
             .no_proxy()
@@ -159,8 +156,8 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
         root.display()
     );
     let mode = auth::ready_mode(root)?;
-    let (config, until) = tls::server(root, mode)?;
-    let http = client(root, mode)?;
+    let (config, until) = tls::server(root)?;
+    let http = client(root)?;
     let push_configured = http.is_some();
     auth::ready_store(root, mode)?;
     let listener = TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("BIND {addr}: {e}"))?;
@@ -224,7 +221,7 @@ fn push_does_not_lock_devices_or_resurrect_revoked_jobs() -> Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     fs::write(
         root.join("access.json"),
-        br#"{"organization":"mdm.example","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"mdm.example","department":"eng"}"#,
     )?;
     let mut store = Store::open(root)?;
     let peer = Store::open(root)?;
@@ -266,47 +263,8 @@ fn push_does_not_lock_devices_or_resurrect_revoked_jobs() -> Result<()> {
     Ok(())
 }
 
-/// CA, server and APNs client certificates in a 0700 directory.
 #[cfg(test)]
-fn fixture() -> Result<tempfile::TempDir> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = tempfile::tempdir()?;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-    let openssl = |args: &str| -> Result<()> {
-        let out = std::process::Command::new("openssl")
-            .args(args.split(' '))
-            .current_dir(dir.path())
-            .output()?;
-        ensure!(out.status.success(), "openssl {args}");
-        Ok(())
-    };
-    for name in ["ca", "server", "apns"] {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dir.path().join(format!("{name}.key")))?;
-    }
-    openssl(
-        "req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign",
-    )?;
-    for (name, usage) in [("server", "serverAuth"), ("apns", "clientAuth")] {
-        openssl(&format!(
-            "req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={name}"
-        ))?;
-        fs::write(
-            dir.path().join("ext"),
-            format!(
-                "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage={usage}\n"
-            ),
-        )?;
-        openssl(&format!(
-            "x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out {name}.pem -days 1 -extfile ext"
-        ))?;
-    }
-    Ok(dir)
-}
-
+mod fixtures;
 /// Loopback APNs: one TLS connection, client certificate required, two pushes.
 #[cfg(test)]
 async fn apns(listener: tokio::net::TcpListener, config: Arc<ServerConfig>) -> Result<usize> {
@@ -358,7 +316,7 @@ async fn apns(listener: tokio::net::TcpListener, config: Arc<ServerConfig>) -> R
 
 #[test]
 fn pooled_h2() -> Result<()> {
-    let dir = fixture()?;
+    let dir = fixtures::fixture(&rcgen::PKCS_ML_DSA_87)?;
     let root = dir.path();
     let pem =
         |name: &str| CertificateDer::pem_file_iter(root.join(name))?.collect::<Result<Vec<_>, _>>();
@@ -366,9 +324,7 @@ fn pooled_h2() -> Result<()> {
     for cert in pem("ca.pem")? {
         trust.add(cert)?;
     }
-    let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
-    crypto.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024];
-    let provider = Arc::new(crypto);
+    let provider = tls::provider();
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(trust), provider.clone()).build()?;
     let mut tls = ServerConfig::builder_with_provider(provider)
@@ -391,11 +347,9 @@ fn pooled_h2() -> Result<()> {
                 tokio::time::timeout(Duration::from_secs(20), apns(listener, Arc::new(tls))).await?
             })
     });
-    assert!(tls::existing_push(root).is_ok());
-    assert!(client(root, auth::Mode::Native).is_err());
+    assert!(client(root).is_err());
     fs::copy(root.join("ca.pem"), root.join("apns-ca.pem"))?;
-    assert!(tls::existing_push(root).is_err());
-    let http = client(root, auth::Mode::Native)?.context("expected_test_client")?;
+    let http = client(root)?.context("expected_test_client")?;
     let mut d = enrollment(
         &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+900}),
     )?;

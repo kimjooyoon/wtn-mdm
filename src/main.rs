@@ -414,7 +414,7 @@ fn agent(root: &Store, r: &Value) -> Result<Value> {
         return fleet::run(root, r, op == "refresh_posture");
     }
     if op == "profile" {
-        return profile::generate(r, root.mode);
+        return profile::generate(r);
     }
     if op == "audit" {
         return root.history(r);
@@ -498,7 +498,7 @@ fn discover() -> Value {
     json!({
         "auth":{"domain":auth::DOMAIN,"algorithm":auth::ALGORITHM,"public_key_bytes":auth::KEY,
             "signature_bytes":auth::SIGNATURE,"hex_case":"lower","fallback":false,
-            "existing":{"domain":"wtn-mdm/v2","algorithm":"ML-DSA-65","public_key_bytes":1952,"signature_bytes":3309},
+            "existing":{"domain":"wtn-mdm/v2","historical":true,"access":false},
             "sign":"payload UTF-8","envelope":["payload","signature"],"hex":true,
             "fields":["domain","algorithm","agent","organization","department","nonce","until","op"],
             "ttl":60,"socket":"unix-stream-json-eof","preferred_socket":socket,
@@ -507,8 +507,7 @@ fn discover() -> Value {
         "device":{"transport":transport::SUITE,"kx":transport::KX,"roots":"ca.pem",
             "enrollment":"external","fallback":false,"apple_rsa_scep":false,
             "database":auth::Mode::Native.database(),"separate_state":true,
-            "existing":{"version":"wtn-mdm/v2","transport":auth::Mode::Existing.transport(),
-                "database":auth::Mode::Existing.database(),"apple_rsa_scep":true}},
+            "existing":{"version":"wtn-mdm/v2","database":"mdm.db","access":false}},
         "_links":{"audit":{"op":"audit","after":0},
             "invite":{"op":"invite","required":["topic","origin","udid","expires"]},
             "fleet":{"op":"fleet","required":["pins"],"max_items":fleet::LIMIT,"row_order":"pins","atomic":"device"},
@@ -519,25 +518,6 @@ fn discover() -> Value {
             "push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},
         "max_attempts":5,"max_queue":32
     })
-}
-fn discover_existing() -> Value {
-    let mut value = discover();
-    let auth = value["auth"].as_object_mut().unwrap();
-    let existing = auth.remove("existing").unwrap();
-    auth.extend(existing.as_object().unwrap().clone());
-    auth.insert(
-        "policy".into(),
-        json!({"file":"access.json","keys":["organization","department","agents"],
-        "agents":{"<agent>":["algorithm","public_key","expires","operations","commands"]}}),
-    );
-    value["device"] = value["device"]["existing"].take();
-    value["_links"]["invite"]["required"] =
-        json!(["topic", "origin", "scep", "challenge", "udid", "expires"]);
-    value["_links"]["profile"]
-        .as_object_mut()
-        .unwrap()
-        .remove("offline_only");
-    value
 }
 fn run() -> Result<Value> {
     let args: Vec<String> = env::args().skip(1).collect();

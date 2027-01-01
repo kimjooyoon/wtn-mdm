@@ -25,7 +25,7 @@ fn nonce_expiry_survives_restart_and_clock_rollback() -> Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     fs::write(
         root.join("access.json"),
-        br#"{"organization":"org","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"org","department":"eng"}"#,
     )?;
     let admit = |actor, nonce, t, until| -> Result<()> {
         let mut store = Store::open(root)?;

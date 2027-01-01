@@ -58,12 +58,8 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
 
 fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<Value> {
     if envelope["op"] == "discover" {
-        if root.join("access.json").try_exists()? && ready_mode(root)? == Mode::Existing {
-            ensure!(
-                !root.join(Mode::Native.database()).try_exists()?,
-                "separate_state_required"
-            );
-            return Ok(discover_existing());
+        if root.join("access.json").try_exists()? {
+            ready_mode(root)?;
         }
         return Ok(discover());
     }

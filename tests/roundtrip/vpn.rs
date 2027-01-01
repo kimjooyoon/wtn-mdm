@@ -139,8 +139,8 @@ impl Controller {
         )
         .unwrap();
         let mut previous = Vec::new();
-        for (revision, binary) in [(1, old.clone()), (2, current)] {
-            c.binary = binary;
+        c.binary = old;
+        for revision in 1..=2 {
             c.desired["revision"] = json!(revision);
             let plan = c.call(&json!({"op":"plan","desired":c.desired}), true);
             assert_eq!(plan["algorithm"], "ML-DSA-65");
@@ -159,10 +159,21 @@ impl Controller {
             assert!(bytes.starts_with(&previous) && bytes.len() > previous.len());
             previous = bytes;
         }
-        c.binary = old;
         let head = c.call(&json!({"op":"observe"}), true);
         assert_eq!(head["desired"]["revision"], 2);
         assert_eq!(head["live"], true);
+        c.binary = current;
+        let frozen = c.call(&json!({"op":"observe"}), true);
+        assert_eq!(frozen["desired"], head["desired"]);
+        assert_eq!(frozen["historical"], true);
+        assert_eq!(frozen["live"], false);
+        c.desired["revision"] = json!(3);
+        for op in ["apply", "plan", "recover", "rotate"] {
+            assert_eq!(
+                c.call(&json!({"op":op,"desired":c.desired}), false)["error"],
+                "historical_only"
+            );
+        }
         assert_eq!(fs::read(log).unwrap(), previous);
     }
 
@@ -174,7 +185,7 @@ impl Controller {
             let path = c.home.join("controller.ml65.pub");
             fs::write(&path, key.public_key().as_ref()).unwrap();
             let plan = json!({"op":"plan","desired":c.desired});
-            assert_eq!(c.call(&plan, false)["error"], "mdm_suite_mismatch");
+            assert_eq!(c.call(&plan, false)["error"], "historical_only");
             c.binary = fs::canonicalize(old).unwrap();
             c.call(&plan, false);
             assert!(!c.home.join("policy.lines").exists());

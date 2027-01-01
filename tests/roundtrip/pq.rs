@@ -73,6 +73,7 @@ pub(super) fn client(
 }
 
 fn denied_start(fx: &Fx) {
+    let old = fs::read(fx.dir.join("mdm.db")).ok();
     let mut server = Server(
         Command::new(EXE)
             .args([".", "serve", "127.0.0.1:0", "agent.sock"])
@@ -93,7 +94,7 @@ fn denied_start(fx: &Fx) {
     assert_eq!(server.0.wait().unwrap().code(), Some(1));
     assert!(line(&mut BufReader::new(server.0.stdout.take().unwrap())).is_none());
     assert!(!fx.dir.join("agent.sock").exists());
-    assert!(!fx.dir.join("mdm.db").exists());
+    assert_eq!(fs::read(fx.dir.join("mdm.db")).ok(), old);
     assert!(!fx.dir.join("mdm-v3.db").exists());
 }
 
@@ -232,6 +233,7 @@ fn staged_installations_keep_existing_scope() {
         binaries.push(fs::canonicalize(old).unwrap());
     }
     for binary in binaries {
+        let current = binary == Path::new(EXE);
         let mut fx = Fx::with_binary(binary, true, &["server", "unknown"]);
         let config = json!({"organization":"mdm.org","department":"eng","agents":{"test":{
             "algorithm":"ML-DSA-65","public_key":hex(fx.key.public_key().as_ref()),
@@ -239,6 +241,23 @@ fn staged_installations_keep_existing_scope() {
             "commands":["SecurityInfo"],"expires":now()+600
         }}});
         fs::write(fx.access(), config.to_string()).unwrap();
+        if current {
+            for cfg in [
+                config.clone(),
+                merge(config.clone(), json!({"version":"wtn-mdm/v2"})),
+                merge(config, json!({"version":"wtn-mdm/v3"})),
+            ] {
+                let before = cfg.to_string();
+                fs::write(fx.access(), &before).unwrap();
+                denied_start(&fx);
+                fx.execute(&fx.sign(json!({"op":"audit"})), false);
+                fx.execute(&json!({"op":"discover"}), false);
+                assert_eq!(fs::read(fx.access()).unwrap(), before.as_bytes());
+                assert!(!fx.dir.join("mdm.db").exists());
+                assert!(!fx.dir.join("mdm-v3.db").exists());
+            }
+            continue;
+        }
         let server = fx.serve();
         let discovery = fx.rpc(&json!({"op":"discover"}));
         assert_eq!(discovery["auth"]["domain"], "wtn-mdm/v2");
@@ -269,40 +288,31 @@ fn staged_installations_keep_existing_scope() {
             "device",
             plist!({"Status":"Acknowledged","CommandUUID":uuid,"SecurityInfo":(security())}),
         );
-        let record = || {
+        let record = |fx: &Fx| {
             fx.db()
                 .query_row("SELECT body FROM devices WHERE pin=?", [&pin], |row| {
                     row.get::<_, Vec<u8>>(0)
                 })
                 .unwrap()
         };
-        let before = record();
+        let before = record(&fx);
         let state: Value = serde_json::from_slice(&before).unwrap();
         assert!(state["posture_until"].as_u64().unwrap() > now());
         assert!(state.get("posture_transport").is_none());
         vpn::Controller::existing(&fx, &pin);
-        assert_eq!(record(), before);
+        assert_eq!(record(&fx), before);
         drop(server);
         fs::remove_file(fx.dir.join("agent.sock")).unwrap();
         fx.binary = EXE.into();
-        let _server = fx.serve();
-        assert_eq!(
-            fx.agent(&pin, json!({"op":"observe"}), true)["phase"],
-            "active"
-        );
-        fx.send(false, true, "device", plist!({"Status":"Idle"}));
-        let raw: Vec<u8> = fx
-            .db()
-            .query_row("SELECT body FROM devices WHERE pin=?", [&pin], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(raw, before);
+        denied_start(&fx);
+        fx.execute(&fx.sign(json!({"op":"observe","pin":pin})), false);
+        assert_eq!(record(&fx), before);
         let native = Fx::new(&[]);
         fs::write(fx.access(), policy(&native).to_string()).unwrap();
         let denied = fx.execute(&native.sign(json!({"op":"audit"})), false);
         assert_eq!(denied["error"], "separate_state_required");
-        fx.send(false, false, "device", plist!({"Status":"Idle"}));
+        denied_start(&fx);
+        assert_eq!(record(&fx), before);
         assert!(!fx.dir.join("mdm-v3.db").exists());
     }
 }

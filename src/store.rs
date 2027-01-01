@@ -30,7 +30,7 @@ impl Store {
                 && (file.dev(), file.ino()) == self.identity,
             "mdm.db: not the opened 0600 regular file"
         );
-        Self::check_version(&self.db, self.mode)?;
+        Self::check_version(&self.db)?;
         Self::check_scope(&self.db, &self.org, &self.department)
     }
     #[cfg(test)]
@@ -48,13 +48,9 @@ impl Store {
         let org = field(cfg, "organization")?.to_owned();
         let department = field(cfg, "department")?.to_owned();
         let mode = auth::Mode::configured(cfg)?;
-        let other = match mode {
-            auth::Mode::Existing => auth::Mode::Native,
-            auth::Mode::Native => auth::Mode::Existing,
-        };
         // Never reinterpret an existing enrollment, invitation or queued job as a new suite.
         ensure!(
-            fs::symlink_metadata(root.join(other.database()))
+            fs::symlink_metadata(root.join("mdm.db"))
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
             "separate_state_required"
         );
@@ -69,7 +65,7 @@ impl Store {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        if fresh && mode == auth::Mode::Native {
+        if fresh {
             ensure!(
                 db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
                     r.get::<_, bool>(0)
@@ -78,7 +74,7 @@ impl Store {
             );
             db.pragma_update(None, "user_version", 3)?;
         }
-        Self::check_version(&db, mode)?;
+        Self::check_version(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS scope(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT,dept TEXT);
  CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY,rev INTEGER,body BLOB);
@@ -110,15 +106,9 @@ impl Store {
             department,
         })
     }
-    fn check_version(db: &Connection, mode: auth::Mode) -> Result<()> {
+    fn check_version(db: &Connection) -> Result<()> {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            matches!(
-                (mode, version),
-                (auth::Mode::Existing, 0) | (auth::Mode::Native, 3)
-            ),
-            "state_version_mismatch"
-        );
+        ensure!(version == 3, "state_version_mismatch");
         Ok(())
     }
     fn check_scope(db: &Connection, org: &str, department: &str) -> Result<()> {
@@ -224,18 +214,11 @@ impl Store {
     pub fn invite(&self, r: &Value) -> Result<Value> {
         let d = enrollment(r)?;
         let cn = format!("wtn-{}", id());
-        let mut profile = if self.mode == auth::Mode::Existing {
-            let mut input = r.clone();
-            input["subject"] = json!(cn);
-            profile::generate(&input, self.mode)?
-        } else {
-            ensure!(
-                r.get("scep").is_none() && r.get("challenge").is_none(),
-                "external_identity_required"
-            );
-            json!({"certificate":{"algorithm":auth::ALGORITHM,"issuer":"external",
-                "common_name":cn,"usage":"clientAuth","transport":transport::SUITE}})
-        };
+        ensure!(
+            r.get("scep").is_none() && r.get("challenge").is_none(),
+            "external_identity_required"
+        );
+        let mut profile = json!({"certificate":{"algorithm":auth::ALGORITHM,"issuer":"external","common_name":cn,"usage":"clientAuth","transport":transport::SUITE}});
         let until = d.expires.min(now()? + 600);
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM invites WHERE until<=?", [now()? as i64])?;
@@ -302,28 +285,32 @@ pub fn state(
 
 #[test]
 fn state_cannot_change_version_by_renaming() -> Result<()> {
-    for (from, to) in [
-        (auth::Mode::Existing, auth::Mode::Native),
-        (auth::Mode::Native, auth::Mode::Existing),
-    ] {
-        let dir = tempfile::tempdir()?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        let open = |mode| {
-            let mut config = json!({"organization":"org","department":"eng"});
-            if mode == auth::Mode::Native {
-                config["version"] = json!(auth::DOMAIN);
-            }
-            Store::open_database(dir.path(), &config)
-        };
-        drop(open(from)?);
-        assert!(open(to).is_err());
-        let old = dir.path().join(from.database());
-        let new = dir.path().join(to.database());
-        fs::rename(&old, &new)?;
-        assert!(open(to).is_err());
-        fs::rename(new, old)?;
-        drop(open(from)?);
-    }
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let current = json!({"organization":"org","department":"eng","version":auth::DOMAIN});
+    let old = json!({"organization":"org","department":"eng","version":"wtn-mdm/v2"});
+    let open = |cfg| Store::open_database(dir.path(), cfg);
+    let prior = dir.path().join("mdm.db");
+    let native = dir.path().join("mdm-v3.db");
+    let db = Connection::open(&prior)?;
+    db.execute("CREATE TABLE preserved(id INTEGER PRIMARY KEY)", [])?;
+    drop(db);
+    fs::set_permissions(&prior, fs::Permissions::from_mode(0o600))?;
+    let bytes = fs::read(&prior)?;
+    assert!(open(&current).is_err());
+    assert!(open(&old).is_err());
+    assert!(!native.exists());
+    fs::rename(&prior, &native)?;
+    assert!(open(&current).is_err());
+    assert_eq!(fs::read(&native)?, bytes);
+    fs::rename(&native, dir.path().join("preserved"))?;
+    drop(open(&current)?);
+    assert!(open(&old).is_err());
+    fs::rename(&native, &prior)?;
+    assert!(open(&old).is_err());
+    assert!(open(&current).is_err());
+    fs::rename(&prior, &native)?;
+    drop(open(&current)?);
     Ok(())
 }
 
@@ -334,9 +321,9 @@ fn database_permissions_and_symlink_rejection() -> Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     fs::write(
         root.join("access.json"),
-        br#"{"organization":"org","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"org","department":"eng"}"#,
     )?;
-    let path = root.join("mdm.db");
+    let path = root.join("mdm-v3.db");
     let other = root.join("other");
     fs::write(&other, b"unrelated")?;
     fs::set_permissions(&other, fs::Permissions::from_mode(0o640))?;
@@ -360,7 +347,7 @@ fn reused_store_rechecks_scope_and_file_identity() -> Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     fs::write(
         root.join("access.json"),
-        br#"{"organization":"org","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"org","department":"eng"}"#,
     )?;
     let store = Store::open(root)?;
     store.revalidate(root)?;

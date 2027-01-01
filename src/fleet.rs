@@ -240,7 +240,7 @@ fn scoped_refresh_rechecks_each_device_and_validates_all_pins_first() -> Result<
     d.phase = "active".into();
     fs::write(
         root.join("access.json"),
-        br#"{"organization":"mdm.org","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"mdm.org","department":"eng"}"#,
     )?;
     let root = &Store::open(root)?;
     for pin in &pins[..2] {
@@ -314,7 +314,7 @@ fn migration_respects_concurrent_writes_and_transaction_rollback() -> Result<()>
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     fs::write(
         path.join("access.json"),
-        br#"{"organization":"mdm.org","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"mdm.org","department":"eng"}"#,
     )?;
     let a = Store::open(path)?;
     let b = Store::open(path)?;
@@ -376,7 +376,7 @@ fn refresh_isolates_failed_audit_and_rechecks_revocation() -> Result<()> {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     fs::write(
         dir.path().join("access.json"),
-        br#"{"organization":"mdm.org","department":"eng"}"#,
+        br#"{"version":"wtn-mdm/v3","organization":"mdm.org","department":"eng"}"#,
     )?;
     let a = Store::open(dir.path())?;
     let b = Store::open(dir.path())?;
