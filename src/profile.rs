@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn generate(r: &Value) -> Result<Value> {
+pub fn generate(r: &Value, mode: auth::Mode) -> Result<Value> {
     let origin = https("origin", field(r, "origin")?)?
         .origin()
         .ascii_serialization();
@@ -35,15 +35,21 @@ pub fn generate(r: &Value) -> Result<Value> {
     "CheckOutWhenRemoved":true,"Topic":topic,"AccessRights":(1|2|16|1024|4096)
     });
     let profile = plist!({"PayloadType":"Configuration","PayloadScope":"System","PayloadIdentifier":"io.wtn.enrollment","PayloadVersion":1,"PayloadUUID":id(),"PayloadDisplayName":"WTN MDM","PayloadContent":[identity,mdm]});
-    Ok(
-        json!({"mobileconfig":xml(&profile)?,"signed":false,"sensitive":true,
-            "offline_only":true,"compatible_with_serve":false,"identity":"RSA-2048"}),
-    )
+    let mut output = json!({"mobileconfig":xml(&profile)?,"signed":false,"sensitive":true});
+    if mode == auth::Mode::Existing {
+        output["_links"] = json!({"next":{"op":"enroll","topic":topic,"origin":origin,"required":["pin","udid","expires"]}});
+    } else {
+        output["offline_only"] = json!(true);
+        output["compatible_with_serve"] = json!(false);
+        output["identity"] = json!("RSA-2048");
+    }
+    Ok(output)
 }
 #[test]
 fn minimal_rights() -> Result<()> {
     let p = generate(
         &json!({"origin":"https://mdm.example.org","scep":"https://ca.example.org","challenge":"fixture","topic":"com.apple.mgmt.External.test"}),
+        auth::Mode::Existing,
     )?;
     let data = Plist::from_reader_xml(p["mobileconfig"].as_str().unwrap().as_bytes())?;
     let items = data.as_dictionary().unwrap()["PayloadContent"]

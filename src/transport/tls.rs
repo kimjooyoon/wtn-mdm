@@ -66,35 +66,51 @@ fn validity(der: &CertificateDer<'_>, root: bool) -> Result<u64> {
     Ok(cert.validity().not_after.timestamp().try_into()?)
 }
 
-pub(super) fn server(root: &Path) -> Result<(Arc<ServerConfig>, u64)> {
+pub(super) fn server(root: &Path, mode: auth::Mode) -> Result<(Arc<ServerConfig>, u64)> {
     let mut trust = RootCertStore::empty();
     let mut until = u64::MAX;
     for ca in certs(root, "ca.pem")? {
-        until = until.min(validity(&ca, true)?);
+        if mode == auth::Mode::Native {
+            until = until.min(validity(&ca, true)?);
+        }
         trust.add(ca)?;
     }
     let chain = certs(root, "server.pem")?;
-    until = until.min(validity(&chain[0], false)?);
-    let crypto = provider();
-    webpki::EndEntityCert::try_from(&chain[0])?
-        .verify_for_usage(
-            crypto.signature_verification_algorithms.all,
-            &trust.roots,
-            &chain[1..],
-            UnixTime::now(),
-            webpki::KeyUsage::server_auth(),
-            None,
-            None,
-        )
-        .context("untrusted_server_chain")?;
+    let crypto = match mode {
+        auth::Mode::Native => {
+            until = until.min(validity(&chain[0], false)?);
+            let crypto = provider();
+            webpki::EndEntityCert::try_from(&chain[0])?
+                .verify_for_usage(
+                    crypto.signature_verification_algorithms.all,
+                    &trust.roots,
+                    &chain[1..],
+                    UnixTime::now(),
+                    webpki::KeyUsage::server_auth(),
+                    None,
+                    None,
+                )
+                .context("untrusted_server_chain")?;
+            crypto
+        }
+        auth::Mode::Existing => {
+            // Existing public server certificates need not share the SCEP client CA.
+            let (_, leaf) = x509_parser::parse_x509_certificate(&chain[0])
+                .map_err(|_| anyhow::anyhow!("invalid_certificate"))?;
+            ensure!(leaf.validity().is_valid(), "expired_server_certificate");
+            until = leaf.validity().not_after.timestamp().try_into()?;
+            Arc::new(aws_lc_rs::default_provider())
+        }
+    };
     let key = PrivateKeyDer::from_pem_file(checked(root, "server.key", 0o077)?)?;
     let signing = CertifiedKey::from_der(chain, key, &crypto)?;
     signing.keys_match()?;
     ensure!(
-        signing
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_87])
-            .is_some(),
+        mode == auth::Mode::Existing
+            || signing
+                .key
+                .choose_scheme(&[SignatureScheme::ML_DSA_87])
+                .is_some(),
         "ml_dsa_87_server_required"
     );
     let verifier =
@@ -105,6 +121,18 @@ pub(super) fn server(root: &Path) -> Result<(Arc<ServerConfig>, u64)> {
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(signing)));
     tls.send_tls13_tickets = 0;
     Ok((Arc::new(tls), until))
+}
+
+pub(super) fn existing_push(root: &Path) -> Result<reqwest::Identity> {
+    ensure!(
+        fs::symlink_metadata(root.join("apns-ca.pem"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "unexpected_native_push_root"
+    );
+    let mut pem = fs::read(checked(root, "apns.pem", 0o022)?)?;
+    pem.push(b'\n');
+    pem.extend(fs::read(checked(root, "apns.key", 0o077)?)?);
+    Ok(reqwest::Identity::from_pem(&pem)?)
 }
 
 // APNs carries a wakeup only. Its external PKI is separate from device admission.

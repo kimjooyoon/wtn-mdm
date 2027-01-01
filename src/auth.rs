@@ -2,7 +2,7 @@ use super::*;
 mod pq;
 #[cfg(test)]
 mod tests;
-pub use pq::{ALGORITHM, DOMAIN, KEY, SIGNATURE};
+pub use pq::{ALGORITHM, DOMAIN, KEY, Mode, SIGNATURE};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -58,6 +58,13 @@ pub fn dispatch(root: &Path, envelope: &Value) -> Result<Value> {
 
 fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<Value> {
     if envelope["op"] == "discover" {
+        if root.join("access.json").try_exists()? && ready_mode(root)? == Mode::Existing {
+            ensure!(
+                !root.join(Mode::Native.database()).try_exists()?,
+                "separate_state_required"
+            );
+            return Ok(discover_existing());
+        }
         return Ok(discover());
     }
     let raw = envelope["payload"]
@@ -82,7 +89,7 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
     };
     let policy = &cfg["agents"][actor];
     ensure!(policy.is_object(), "agent: not in access.json agents");
-    pq::ready(cfg, now()?)?;
+    let mode = pq::ready(cfg, now()?)?;
     pq::verify(policy, envelope, &r, raw)?;
     let op = field(&r, "op")?;
     let nonce = field(&r, "nonce")?;
@@ -96,6 +103,7 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
             .store
             .insert(Store::open_agent(root, snapshot, cfg)?),
     };
+    ensure!(store.mode == mode, "policy_version_changed");
     ensure!(
         r["organization"] == store.org && r["organization"] == cfg["organization"],
         "organization: mismatch"
@@ -180,10 +188,17 @@ pub fn read_policy(root: &Path) -> Result<Vec<u8>> {
     fs::read(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
-pub fn ready_store(root: &Path) -> Result<Store> {
+pub fn ready_mode(root: &Path) -> Result<Mode> {
+    pq::ready(&input::parse(&read_policy(root)?)?, now()?)
+}
+
+pub fn ready_store(root: &Path, expected: Mode) -> Result<Store> {
     let snapshot = read_policy(root)?;
     let policy = input::parse(&snapshot)?;
-    pq::ready(&policy, now()?)?;
+    ensure!(
+        pq::ready(&policy, now()?)? == expected,
+        "policy_version_changed"
+    );
     Store::open_agent(root, &snapshot, &policy)
 }
 

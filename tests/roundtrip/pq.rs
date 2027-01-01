@@ -46,7 +46,7 @@ pub(super) fn boundaries(fx: &Fx, cfg: &Value, request: &Value) {
 }
 
 pub(super) fn policy(fx: &Fx) -> Value {
-    json!({"organization":"mdm.org","department":"eng","agents":{"test":{
+    json!({"version":"wtn-mdm/v3","organization":"mdm.org","department":"eng","agents":{"test":{
         "domain":"wtn-mdm/v3","algorithm":"ML-DSA-87","public_key":hex(fx.key.public_key().as_ref()),
         "operations":["audit"],"commands":[],"expires":now()+600
     }}})
@@ -94,11 +94,24 @@ fn denied_start(fx: &Fx) {
     assert!(line(&mut BufReader::new(server.0.stdout.take().unwrap())).is_none());
     assert!(!fx.dir.join("agent.sock").exists());
     assert!(!fx.dir.join("mdm.db").exists());
+    assert!(!fx.dir.join("mdm-v3.db").exists());
 }
 
 #[test]
 fn activation_precedes_listeners() {
     let fx = Fx::new(&["server"]);
+    let mut implicit = policy(&fx);
+    implicit.as_object_mut().unwrap().remove("version");
+    fs::write(fx.access(), implicit.to_string()).unwrap();
+    denied_start(&fx);
+    for version in ["wtn-mdm/v2", "wtn-mdm/v4", ""] {
+        fs::write(
+            fx.access(),
+            merge(policy(&fx), json!({"version":version})).to_string(),
+        )
+        .unwrap();
+        denied_start(&fx);
+    }
     for change in [
         json!({"domain":"wtn-mdm/v2"}),
         json!({"algorithm":"Ed25519"}),
@@ -185,7 +198,11 @@ fn explicit_v2_and_agent_rotation() {
     let envelope = json!({"payload":payload,"signature":hex(&sig)});
     assert_eq!(fx.rpc(&envelope)["error"], "request_denied");
     fs::write(fx.access(), v2.to_string()).unwrap();
-    assert!(fx.rpc(&envelope)["rows"].is_array());
+    assert_eq!(fx.rpc(&envelope)["error"], "request_denied");
+    v2.as_object_mut().unwrap().remove("version");
+    fs::write(fx.access(), v2.to_string()).unwrap();
+    assert_eq!(fx.rpc(&envelope)["error"], "request_denied");
+    assert!(!fx.dir.join("mdm.db").exists());
     assert_eq!(fx.rpc(&queued)["error"], "request_denied");
     fx.key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
     fs::write(fx.access(), policy(&fx).to_string()).unwrap();
@@ -205,5 +222,87 @@ fn explicit_v2_and_agent_rotation() {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         assert!(tls.complete_io(&mut stream).is_err());
+    }
+}
+
+#[test]
+fn staged_installations_keep_existing_scope() {
+    let mut binaries = vec![PathBuf::from(EXE)];
+    if let Some(old) = std::env::var_os("WTN_MDM_V2") {
+        binaries.push(fs::canonicalize(old).unwrap());
+    }
+    for binary in binaries {
+        let mut fx = Fx::with_binary(binary, true, &["server", "unknown"]);
+        let config = json!({"organization":"mdm.org","department":"eng","agents":{"test":{
+            "algorithm":"ML-DSA-65","public_key":hex(fx.key.public_key().as_ref()),
+            "operations":["invite","profile","enroll","observe","queue","audit"],
+            "commands":["SecurityInfo"],"expires":now()+600
+        }}});
+        fs::write(fx.access(), config.to_string()).unwrap();
+        let server = fx.serve();
+        let discovery = fx.rpc(&json!({"op":"discover"}));
+        assert_eq!(discovery["auth"]["domain"], "wtn-mdm/v2");
+        assert_eq!(discovery["auth"]["algorithm"], "ML-DSA-65");
+        assert_eq!(discovery["auth"]["signature_bytes"], 3309);
+        assert_eq!(discovery["_links"]["invite"]["required"][2], "scep");
+        let hello = || plist!({"MessageType":"Authenticate","Topic":TOPIC});
+        fx.send(true, false, "unknown", hello());
+        let request = json!({"op":"profile","topic":TOPIC,"origin":"https://pkg.example.org",
+            "scep":"https://ca.example.org","challenge":"fixture","udid":"mac","expires":now()+600});
+        let profile = fx.rpc(&fx.sign(request.clone()));
+        assert_eq!(profile["_links"]["next"]["op"], "enroll");
+        let invite = fx.rpc(&fx.sign(merge(request, json!({"op":"invite"}))));
+        assert!(invite["mobileconfig"].is_string());
+        assert!(invite.get("certificate").is_none());
+        fx.leaf("device", invite["subject"].as_str().unwrap());
+        let pin = fx.pin("device");
+        fx.send(true, true, "device", hello());
+        fx.send(true, true, "device", update("fixture", "test"));
+        fx.agent(&pin, json!({"op":"queue","request":"SecurityInfo"}), true);
+        let cmd = fx
+            .send(false, true, "device", plist!({"Status":"Idle"}))
+            .unwrap();
+        let uuid = string(&cmd, "CommandUUID");
+        fx.send(
+            false,
+            true,
+            "device",
+            plist!({"Status":"Acknowledged","CommandUUID":uuid,"SecurityInfo":(security())}),
+        );
+        let record = || {
+            fx.db()
+                .query_row("SELECT body FROM devices WHERE pin=?", [&pin], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .unwrap()
+        };
+        let before = record();
+        let state: Value = serde_json::from_slice(&before).unwrap();
+        assert!(state["posture_until"].as_u64().unwrap() > now());
+        assert!(state.get("posture_transport").is_none());
+        vpn::Controller::existing(&fx, &pin);
+        assert_eq!(record(), before);
+        drop(server);
+        fs::remove_file(fx.dir.join("agent.sock")).unwrap();
+        fx.binary = EXE.into();
+        let _server = fx.serve();
+        assert_eq!(
+            fx.agent(&pin, json!({"op":"observe"}), true)["phase"],
+            "active"
+        );
+        fx.send(false, true, "device", plist!({"Status":"Idle"}));
+        let raw: Vec<u8> = fx
+            .db()
+            .query_row("SELECT body FROM devices WHERE pin=?", [&pin], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, before);
+        let native = Fx::new(&[]);
+        fs::write(fx.access(), policy(&native).to_string()).unwrap();
+        let denied = fx.execute(&native.sign(json!({"op":"audit"})), false);
+        assert_eq!(denied["error"], "separate_state_required");
+        fx.send(false, false, "device", plist!({"Status":"Idle"}));
+        assert!(!fx.dir.join("mdm-v3.db").exists());
     }
 }

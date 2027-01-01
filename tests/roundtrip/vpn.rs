@@ -72,8 +72,7 @@ impl Controller {
         )
     }
 
-    pub(super) fn enroll(fx: &Fx, pin: &str) -> Option<Self> {
-        let binary = fs::canonicalize(std::env::var_os("WTN_INTEGRATION")?).unwrap();
+    fn fixture(fx: &Fx, pin: &str, binary: PathBuf) -> Self {
         let home = fx.root.path().to_owned();
         chmod(&home, 0o700);
         let identity = |name| {
@@ -84,7 +83,9 @@ impl Controller {
                 .unwrap();
             assert!(out.status.success());
             let identity = serde_json::from_slice::<Value>(&out.stdout).unwrap();
-            assert_eq!(identity["authentication"], "ML-DSA-87");
+            if !fx.existing {
+                assert_eq!(identity["authentication"], "ML-DSA-87");
+            }
             identity["peer"].clone()
         };
         let device = identity("client");
@@ -99,7 +100,7 @@ impl Controller {
             "reason":"test","attempt_limit":2,"grants":[{"device":device,"department":"eng",
             "local":"10.0.0.2","remote":"10.0.0.1","endpoint":"192.0.2.1:443",
             "peer_sha256":peer,"tcp":[443],"udp":[]}]});
-        let mut c = Self {
+        let c = Self {
             binary,
             home,
             desired,
@@ -111,6 +112,75 @@ impl Controller {
             c.call(&json!({"op":"observe"}), false)["error"],
             "pqc_enrollment_required"
         );
+        c
+    }
+
+    pub(super) fn existing(fx: &Fx, pin: &str) {
+        use aws_lc_rs::signature::ML_DSA_65_SIGNING;
+        let Some(old) = std::env::var_os("WTN_VPN_V2") else {
+            return;
+        };
+        let old = fs::canonicalize(old).unwrap();
+        let current = fs::canonicalize(std::env::var_os("WTN_INTEGRATION").unwrap()).unwrap();
+        let mut c = Self::fixture(fx, pin, old.clone());
+        c.binary = current.clone();
+        let native = c.home.join("controller.ml87.pub");
+        fs::write(&native, c.new_key("native")).unwrap();
+        let plan = json!({"op":"plan","desired":c.desired});
+        assert_eq!(c.call(&plan, false)["error"], "mdm_suite_mismatch");
+        let log = c.home.join("policy.lines");
+        assert!(!log.exists());
+        fs::remove_file(native).unwrap();
+
+        let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        fs::write(
+            c.home.join("controller.ml65.pub"),
+            key.public_key().as_ref(),
+        )
+        .unwrap();
+        let mut previous = Vec::new();
+        for (revision, binary) in [(1, old.clone()), (2, current)] {
+            c.binary = binary;
+            c.desired["revision"] = json!(revision);
+            let plan = c.call(&json!({"op":"plan","desired":c.desired}), true);
+            assert_eq!(plan["algorithm"], "ML-DSA-65");
+            let message = plan["message"].as_str().unwrap();
+            let fields: Value = serde_json::from_str(message).unwrap();
+            assert_eq!(fields[0], "wtn-vpn/v2");
+            assert_eq!(fields.as_array().unwrap().len(), 4);
+            let mut sig = vec![0; 3309];
+            assert_eq!(key.sign(message.as_bytes(), &mut sig).unwrap(), sig.len());
+            let apply = merge(
+                plan["_links"]["next"].clone(),
+                json!({"signature":hex(&sig)}),
+            );
+            assert_eq!(c.call(&apply, true)["revision"], revision);
+            let bytes = fs::read(&log).unwrap();
+            assert!(bytes.starts_with(&previous) && bytes.len() > previous.len());
+            previous = bytes;
+        }
+        c.binary = old;
+        let head = c.call(&json!({"op":"observe"}), true);
+        assert_eq!(head["desired"]["revision"], 2);
+        assert_eq!(head["live"], true);
+        assert_eq!(fs::read(log).unwrap(), previous);
+    }
+
+    pub(super) fn enroll(fx: &Fx, pin: &str) -> Option<Self> {
+        let binary = fs::canonicalize(std::env::var_os("WTN_INTEGRATION")?).unwrap();
+        let mut c = Self::fixture(fx, pin, binary.clone());
+        if let Some(old) = std::env::var_os("WTN_VPN_V2") {
+            let key = PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
+            let path = c.home.join("controller.ml65.pub");
+            fs::write(&path, key.public_key().as_ref()).unwrap();
+            let plan = json!({"op":"plan","desired":c.desired});
+            assert_eq!(c.call(&plan, false)["error"], "mdm_suite_mismatch");
+            c.binary = fs::canonicalize(old).unwrap();
+            c.call(&plan, false);
+            assert!(!c.home.join("policy.lines").exists());
+            fs::remove_file(path).unwrap();
+            c.binary = binary;
+        }
         let public = c.new_key("fixture");
         let path = c.home.join("controller.ml87.pub");
         fs::write(&path, public).unwrap();

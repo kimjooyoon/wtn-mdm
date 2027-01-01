@@ -69,6 +69,8 @@ impl Drop for Server {
 struct Fx {
     root: tempfile::TempDir,
     dir: PathBuf,
+    binary: PathBuf,
+    existing: bool,
     ca: CertifiedIssuer<'static, rcgen::KeyPair>,
     key: PqdsaKeyPair,
     port: u16,
@@ -76,6 +78,9 @@ struct Fx {
 
 impl Fx {
     fn new(leaves: &[&str]) -> Fx {
+        Self::with_binary(EXE.into(), false, leaves)
+    }
+    fn with_binary(binary: PathBuf, existing: bool, leaves: &[&str]) -> Fx {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("mdm");
         fs::create_dir(&dir).unwrap();
@@ -89,12 +94,24 @@ impl Fx {
         let fx = Fx {
             root,
             dir,
+            binary,
+            existing,
             ca: CertifiedIssuer::self_signed(
                 issuer,
-                rcgen::KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap(),
+                rcgen::KeyPair::generate_for(if existing {
+                    &rcgen::PKCS_RSA_SHA256
+                } else {
+                    &PKCS_ML_DSA_87
+                })
+                .unwrap(),
             )
             .unwrap(),
-            key: PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap(),
+            key: PqdsaKeyPair::generate(if existing {
+                &aws_lc_rs::signature::ML_DSA_65_SIGNING
+            } else {
+                &ML_DSA_87_SIGNING
+            })
+            .unwrap(),
             port: 0,
         };
         fx.pem("ca.pem", "CERTIFICATE", fx.ca.der());
@@ -105,7 +122,7 @@ impl Fx {
     }
     fn serve(&mut self) -> Server {
         let mut server = Server(
-            Command::new(EXE)
+            Command::new(&self.binary)
                 .args([".", "serve", "127.0.0.1:0", "agent.sock"])
                 .current_dir(&self.dir)
                 .stdout(Stdio::piped())
@@ -113,8 +130,17 @@ impl Fx {
                 .unwrap(),
         );
         let ready = line(&mut BufReader::new(server.0.stdout.take().unwrap())).unwrap();
-        assert_eq!(ready["transport"], "TLS1.3/secp384r1MLKEM1024/ML-DSA-87");
-        assert_eq!(ready["apns_configured"], false);
+        if self.binary == Path::new(EXE) {
+            assert_eq!(
+                ready["transport"],
+                if self.existing {
+                    "TLS1.3/mtls/wtn-mdm/v2"
+                } else {
+                    "TLS1.3/secp384r1MLKEM1024/ML-DSA-87"
+                }
+            );
+            assert_eq!(ready["apns_configured"], false);
+        }
         self.port = ready["address"]
             .as_str()
             .unwrap()
@@ -147,7 +173,12 @@ impl Fx {
         } else {
             ExtendedKeyUsagePurpose::ClientAuth
         }];
-        let key = rcgen::KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+        let key = rcgen::KeyPair::generate_for(if self.existing {
+            &rcgen::PKCS_RSA_SHA256
+        } else {
+            &PKCS_ML_DSA_87
+        })
+        .unwrap();
         let cert = params.signed_by(&key, &self.ca).unwrap();
         self.pem(&format!("{name}.key"), "PRIVATE KEY", &key.serialize_der());
         self.pem(&format!("{name}.pem"), "CERTIFICATE", cert.der());
@@ -167,10 +198,15 @@ impl Fx {
         self.dir.join("access.json")
     }
     fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.dir.join("mdm.db")).unwrap()
+        rusqlite::Connection::open(self.dir.join(if self.existing {
+            "mdm.db"
+        } else {
+            "mdm-v3.db"
+        }))
+        .unwrap()
     }
     fn sign_raw(&self, payload: String) -> Value {
-        let mut bytes = [0; 4627];
+        let mut bytes = vec![0; if self.existing { 3309 } else { 4627 }];
         assert_eq!(
             self.key.sign(payload.as_bytes(), &mut bytes).unwrap(),
             bytes.len()
@@ -179,12 +215,17 @@ impl Fx {
         json!({"payload":payload,"signature":signature})
     }
     fn sign(&self, request: Value) -> Value {
-        let base = json!({"agent":"test","domain":"wtn-mdm/v3","algorithm":"ML-DSA-87","organization":"mdm.org","department":"eng",
+        let (domain, algorithm) = if self.existing {
+            ("wtn-mdm/v2", "ML-DSA-65")
+        } else {
+            ("wtn-mdm/v3", "ML-DSA-87")
+        };
+        let base = json!({"agent":"test","domain":domain,"algorithm":algorithm,"organization":"mdm.org","department":"eng",
             "nonce":uuid::Uuid::new_v4().simple().to_string(),"until":now()+60});
         self.sign_raw(merge(base, request).to_string())
     }
     fn spawn(&self, data: &Value) -> Child {
-        let mut child = Command::new(EXE)
+        let mut child = Command::new(&self.binary)
             .arg(&self.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -239,7 +280,11 @@ impl Fx {
         let tls = pq::client(
             self,
             client,
-            rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+            if self.existing {
+                rustls::crypto::aws_lc_rs::kx_group::X25519
+            } else {
+                rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024
+            },
         );
         let http = reqwest::blocking::Client::builder()
             .tls_backend_preconfigured(tls)
@@ -343,7 +388,7 @@ fn roundtrip() {
     ];
     let perms = json!({"public_key":public,"domain":"wtn-mdm/v3","algorithm":"ML-DSA-87","operations":ops,
         "commands":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"],"expires":now()+600});
-    let config = json!({"organization":"mdm.org","department":"eng","agents":{"test":perms}});
+    let config = json!({"version":"wtn-mdm/v3","organization":"mdm.org","department":"eng","agents":{"test":perms}});
     fs::write(fx.access(), config.to_string()).unwrap();
     let original = fs::read_to_string(fx.access()).unwrap();
 
@@ -733,6 +778,9 @@ fn roundtrip() {
         true,
     );
     assert_eq!(profile["compatible_with_serve"], false);
+    let legacy = fx.agent(&pin, json!({"op":"invite","topic":TOPIC,"origin":"https://pkg.example.org",
+        "scep":"https://ca.example.org/scep","challenge":"fixture","udid":"mac2","expires":now()+600}), false);
+    assert_eq!(legacy["error"], "external_identity_required");
     let invite = fx.agent(
         &pin,
         json!({"op":"invite","topic":TOPIC,"origin":"https://pkg.example.org",

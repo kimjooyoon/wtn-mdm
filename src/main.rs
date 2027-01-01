@@ -85,7 +85,7 @@ struct Device {
     revision: u64,
     last_push: u64,
     posture_until: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     posture_transport: Option<String>,
 }
 fn enrollment(r: &Value) -> Result<Device> {
@@ -237,7 +237,7 @@ impl Device {
         }
         Ok(())
     }
-    fn next(&mut self, p: &Dictionary) -> Result<String> {
+    fn next(&mut self, p: &Dictionary, mode: auth::Mode) -> Result<String> {
         ensure!(self.phase == "active", "not active");
         let status = text(p, "Status")?;
         if status != "Idle" {
@@ -276,7 +276,8 @@ impl Device {
                 } else {
                     0
                 };
-                self.posture_transport = (self.posture_until > 0).then(|| transport::SUITE.into());
+                self.posture_transport = (self.posture_until > 0 && mode == auth::Mode::Native)
+                    .then(|| mode.transport().into());
             }
             let mut result =
                 json!({"uuid":uuid,"request":j.request,"status":status,"key":j.key,"at":now()?});
@@ -319,6 +320,7 @@ impl Device {
 }
 fn device(
     root: &Path,
+    mode: auth::Mode,
     pin: &str,
     cn: Option<&str>,
     cert_expires: u64,
@@ -328,7 +330,7 @@ fn device(
     ensure!(bytes.len() <= MAX, "oversized");
     let body = Plist::from_reader(std::io::Cursor::new(bytes))?;
     let p = body.as_dictionary().context("plist expected")?;
-    let mut store = auth::ready_store(root)?;
+    let mut store = auth::ready_store(root, mode)?;
     store.operation = if check { "checkin" } else { "receipt" }.into();
     if check
         && let Some(cn) = cn
@@ -360,7 +362,7 @@ fn device(
                 d.checkin(p)?;
                 String::new()
             } else {
-                d.next(p)?
+                d.next(p, mode)?
             };
             let after = (
                 d.phase.clone(),
@@ -412,7 +414,7 @@ fn agent(root: &Store, r: &Value) -> Result<Value> {
         return fleet::run(root, r, op == "refresh_posture");
     }
     if op == "profile" {
-        return profile::generate(r);
+        return profile::generate(r, root.mode);
     }
     if op == "audit" {
         return root.history(r);
@@ -500,10 +502,13 @@ fn discover() -> Value {
             "sign":"payload UTF-8","envelope":["payload","signature"],"hex":true,
             "fields":["domain","algorithm","agent","organization","department","nonce","until","op"],
             "ttl":60,"socket":"unix-stream-json-eof","preferred_socket":socket,
-            "policy":{"file":"access.json","keys":["organization","department","agents"],
+            "policy":{"file":"access.json","version":auth::DOMAIN,"keys":["version","organization","department","agents"],
                 "agents":{"<agent>":["domain","algorithm","public_key","expires","operations","commands"]}}},
         "device":{"transport":transport::SUITE,"kx":transport::KX,"roots":"ca.pem",
-            "enrollment":"external","fallback":false,"apple_rsa_scep":false},
+            "enrollment":"external","fallback":false,"apple_rsa_scep":false,
+            "database":auth::Mode::Native.database(),"separate_state":true,
+            "existing":{"version":"wtn-mdm/v2","transport":auth::Mode::Existing.transport(),
+                "database":auth::Mode::Existing.database(),"apple_rsa_scep":true}},
         "_links":{"audit":{"op":"audit","after":0},
             "invite":{"op":"invite","required":["topic","origin","udid","expires"]},
             "fleet":{"op":"fleet","required":["pins"],"max_items":fleet::LIMIT,"row_order":"pins","atomic":"device"},
@@ -514,6 +519,25 @@ fn discover() -> Value {
             "push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},
         "max_attempts":5,"max_queue":32
     })
+}
+fn discover_existing() -> Value {
+    let mut value = discover();
+    let auth = value["auth"].as_object_mut().unwrap();
+    let existing = auth.remove("existing").unwrap();
+    auth.extend(existing.as_object().unwrap().clone());
+    auth.insert(
+        "policy".into(),
+        json!({"file":"access.json","keys":["organization","department","agents"],
+        "agents":{"<agent>":["algorithm","public_key","expires","operations","commands"]}}),
+    );
+    value["device"] = value["device"]["existing"].take();
+    value["_links"]["invite"]["required"] =
+        json!(["topic", "origin", "scep", "challenge", "udid", "expires"]);
+    value["_links"]["profile"]
+        .as_object_mut()
+        .unwrap()
+        .remove("offline_only");
+    value
 }
 fn run() -> Result<Value> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -560,11 +584,11 @@ fn retries_stop_and_do_not_stall() -> Result<()> {
     let idle = plist!({"Status":"Idle"});
     let idle = idle.as_dictionary().unwrap();
     for _ in 0..5 {
-        assert!(!d.next(idle)?.is_empty());
+        assert!(!d.next(idle, auth::Mode::Native)?.is_empty());
     }
-    assert!(d.next(idle)?.is_empty());
+    assert!(d.next(idle, auth::Mode::Native)?.is_empty());
     assert_eq!(d.results[0]["status"], "RetryExhausted");
-    assert!(d.next(idle)?.contains("SecurityInfo"));
+    assert!(d.next(idle, auth::Mode::Native)?.contains("SecurityInfo"));
     Ok(())
 }
 
@@ -580,7 +604,7 @@ fn security_requires_all_signals() -> Result<()> {
         job.sent = true;
         let report = plist!({"Status":"Acknowledged","CommandUUID":job.uuid.clone(),"SecurityInfo":{"FDE_Enabled":mask&1!=0,"SystemIntegrityProtectionEnabled":mask&2!=0,"FirewallSettings":{"FirewallEnabled":mask&4!=0}}});
         d.queue.push(job);
-        d.next(report.as_dictionary().unwrap())?;
+        d.next(report.as_dictionary().unwrap(), auth::Mode::Native)?;
         assert_eq!(d.posture_until > now()?, mask == 7);
     }
     Ok(())

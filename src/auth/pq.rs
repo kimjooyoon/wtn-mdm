@@ -8,6 +8,37 @@ pub const SIGNATURE: usize = 4627;
 const V2: &str = "wtn-mdm/v2";
 const OLD: &str = "ML-DSA-65";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Existing,
+    Native,
+}
+
+impl Mode {
+    pub fn configured(cfg: &Value) -> Result<Self> {
+        match cfg.get("version") {
+            None => Ok(Self::Existing),
+            Some(v) if v == V2 => Ok(Self::Existing),
+            Some(v) if v == DOMAIN => Ok(Self::Native),
+            _ => bail!("invalid_policy_version"),
+        }
+    }
+
+    pub fn database(self) -> &'static str {
+        match self {
+            Self::Existing => "mdm.db",
+            Self::Native => "mdm-v3.db",
+        }
+    }
+
+    pub fn transport(self) -> &'static str {
+        match self {
+            Self::Existing => "TLS1.3/mtls/wtn-mdm/v2",
+            Self::Native => transport::SUITE,
+        }
+    }
+}
+
 fn decode(name: &str, value: &Value, len: usize) -> Result<Vec<u8>> {
     let s = value.as_str().context(name.to_owned())?;
     ensure!(
@@ -39,14 +70,22 @@ fn authority(policy: &Value) -> Result<(ParsedPublicKey, &'static str, usize)> {
     ))
 }
 
-pub(super) fn ready(cfg: &Value, t: u64) -> Result<()> {
+pub(super) fn ready(cfg: &Value, t: u64) -> Result<Mode> {
+    let mode = Mode::configured(cfg)?;
     let agents = cfg["agents"]
         .as_object()
         .context("pqc_activation_required")?;
     let mut active = false;
     for (name, policy) in agents {
         ensure!((1..=512).contains(&name.len()), "invalid_agent_name");
-        authority(policy)?;
+        let (_, domain, _) = authority(policy)?;
+        ensure!(
+            matches!(
+                (mode, domain),
+                (Mode::Existing, V2) | (Mode::Native, DOMAIN)
+            ),
+            "agent_policy_version_mismatch"
+        );
         let expires = policy["expires"].as_u64().context("missing_agent_expiry")?;
         let ops = policy["operations"]
             .as_array()
@@ -81,7 +120,7 @@ pub(super) fn ready(cfg: &Value, t: u64) -> Result<()> {
             });
     }
     ensure!(active, "pqc_activation_required");
-    Ok(())
+    Ok(mode)
 }
 
 pub(super) fn verify(policy: &Value, envelope: &Value, r: &Value, raw: &str) -> Result<()> {

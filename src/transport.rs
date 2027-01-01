@@ -12,16 +12,20 @@ use std::{
 };
 pub use tls::{KX, SUITE};
 
-fn client(root: &Path) -> Result<Option<reqwest::blocking::Client>> {
+fn client(root: &Path, mode: auth::Mode) -> Result<Option<reqwest::blocking::Client>> {
     if ["apns-ca.pem", "apns.pem", "apns.key"].iter().all(|name| {
         fs::symlink_metadata(root.join(name))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     }) {
         return Ok(None);
     }
+    let builder = reqwest::blocking::Client::builder();
+    let builder = match mode {
+        auth::Mode::Existing => builder.identity(tls::existing_push(root)?),
+        auth::Mode::Native => builder.tls_backend_preconfigured(tls::push(root)?),
+    };
     Ok(Some(
-        reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(tls::push(root)?)
+        builder
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .http2_prior_knowledge()
@@ -70,13 +74,13 @@ fn notify(http: &reqwest::blocking::Client, endpoint: &str, d: &Device) -> bool 
         .send()
         .is_ok_and(|r| r.status() == 200 && r.version() == reqwest::Version::HTTP_2)
 }
-fn worker(root: &Path, http: &reqwest::blocking::Client) -> Result<()> {
-    let mut store = auth::ready_store(root)?;
+fn worker(root: &Path, mode: auth::Mode, http: &reqwest::blocking::Client) -> Result<()> {
+    let mut store = auth::ready_store(root, mode)?;
     store.actor = "apns".into();
     store.operation = "push".into();
     loop {
         let work = dispatch(&store, |d| {
-            auth::ready_store(root).is_ok() && notify(http, "https://api.push.apple.com", d)
+            auth::ready_store(root, mode).is_ok() && notify(http, "https://api.push.apple.com", d)
         })?;
         if !work {
             std::thread::sleep(Duration::from_secs(1));
@@ -86,6 +90,7 @@ fn worker(root: &Path, http: &reqwest::blocking::Client) -> Result<()> {
 
 fn request(
     root: &Path,
+    mode: auth::Mode,
     stream: &mut StreamOwned<ServerConnection, &io_budget::Budget<Arc<TcpStream>>>,
 ) -> Result<String> {
     let mut data = Vec::new();
@@ -139,6 +144,7 @@ fn request(
         .filter(|_| names.next().is_none());
     device(
         root,
+        mode,
         &hash(cert.as_ref()),
         cn,
         parsed.validity().not_after.timestamp().try_into()?,
@@ -152,10 +158,11 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
         "{}: mode&077=0 required",
         root.display()
     );
-    let (config, until) = tls::server(root)?;
-    let http = client(root)?;
+    let mode = auth::ready_mode(root)?;
+    let (config, until) = tls::server(root, mode)?;
+    let http = client(root, mode)?;
     let push_configured = http.is_some();
-    auth::ready_store(root)?;
+    auth::ready_store(root, mode)?;
     let listener = TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("BIND {addr}: {e}"))?;
     if let Some(path) = socket {
         auth::listen(root, path)?;
@@ -164,7 +171,7 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
         let base = root.to_path_buf();
         std::thread::spawn(move || {
             loop {
-                if worker(&base, &http).is_err() {
+                if worker(&base, mode, &http).is_err() {
                     eprintln!(r#"{{"error":"push_worker_unavailable"}}"#);
                 }
                 std::thread::sleep(Duration::from_secs(5));
@@ -174,7 +181,7 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
     println!(
         "{}",
         json!({"state":"listening","address":listener.local_addr()?,
-            "transport":SUITE,"agent_policy":"validated","expires":until,
+            "transport":mode.transport(),"agent_policy":"validated","expires":until,
             "apns_configured":push_configured})
     );
     std::io::stdout().flush()?;
@@ -195,7 +202,7 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
                 return;
             }
             let mut stream = StreamOwned::new(connection, &tcp);
-            let (code, body) = match request(&root, &mut stream) {
+            let (code, body) = match request(&root, mode, &mut stream) {
                 Ok(s) => ("200 OK", s),
                 Err(_) => ("403 Forbidden", String::new()),
             };
@@ -384,9 +391,11 @@ fn pooled_h2() -> Result<()> {
                 tokio::time::timeout(Duration::from_secs(20), apns(listener, Arc::new(tls))).await?
             })
     });
-    assert!(client(root).is_err());
+    assert!(tls::existing_push(root).is_ok());
+    assert!(client(root, auth::Mode::Native).is_err());
     fs::copy(root.join("ca.pem"), root.join("apns-ca.pem"))?;
-    let http = client(root)?.context("expected_test_client")?;
+    assert!(tls::existing_push(root).is_err());
+    let http = client(root, auth::Mode::Native)?.context("expected_test_client")?;
     let mut d = enrollment(
         &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+900}),
     )?;

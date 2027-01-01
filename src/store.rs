@@ -3,6 +3,7 @@ use rusqlite::{Connection, params};
 use std::os::unix::fs::MetadataExt;
 pub struct Store {
     pub db: Connection,
+    pub mode: auth::Mode,
     identity: (u64, u64),
     pub actor: String,
     pub operation: String,
@@ -22,13 +23,14 @@ impl Store {
     }
     pub fn revalidate(&self, root: &Path) -> Result<()> {
         Self::private(root)?;
-        let file = fs::symlink_metadata(root.join("mdm.db"))?;
+        let file = fs::symlink_metadata(root.join(self.mode.database()))?;
         ensure!(
             file.is_file()
                 && file.mode() & 0o777 == 0o600
                 && (file.dev(), file.ino()) == self.identity,
             "mdm.db: not the opened 0600 regular file"
         );
+        Self::check_version(&self.db, self.mode)?;
         Self::check_scope(&self.db, &self.org, &self.department)
     }
     #[cfg(test)]
@@ -45,7 +47,19 @@ impl Store {
     fn open_database(root: &Path, cfg: &Value) -> Result<Self> {
         let org = field(cfg, "organization")?.to_owned();
         let department = field(cfg, "department")?.to_owned();
-        let path = root.canonicalize()?.join("mdm.db");
+        let mode = auth::Mode::configured(cfg)?;
+        let other = match mode {
+            auth::Mode::Existing => auth::Mode::Native,
+            auth::Mode::Native => auth::Mode::Existing,
+        };
+        // Never reinterpret an existing enrollment, invitation or queued job as a new suite.
+        ensure!(
+            fs::symlink_metadata(root.join(other.database()))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "separate_state_required"
+        );
+        let path = root.canonicalize()?.join(mode.database());
+        let fresh = !path.try_exists()?;
         let db = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -55,6 +69,16 @@ impl Store {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        if fresh && mode == auth::Mode::Native {
+            ensure!(
+                db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?,
+                "fresh_native_state_required"
+            );
+            db.pragma_update(None, "user_version", 3)?;
+        }
+        Self::check_version(&db, mode)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS scope(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT,dept TEXT);
  CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY,rev INTEGER,body BLOB);
@@ -78,12 +102,24 @@ impl Store {
         Self::check_scope(&db, &org, &department)?;
         Ok(Self {
             db,
+            mode,
             identity: (file.dev(), file.ino()),
             actor: "device".into(),
             operation: "checkin".into(),
             org,
             department,
         })
+    }
+    fn check_version(db: &Connection, mode: auth::Mode) -> Result<()> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            matches!(
+                (mode, version),
+                (auth::Mode::Existing, 0) | (auth::Mode::Native, 3)
+            ),
+            "state_version_mismatch"
+        );
+        Ok(())
     }
     fn check_scope(db: &Connection, org: &str, department: &str) -> Result<()> {
         ensure!(
@@ -188,15 +224,18 @@ impl Store {
     pub fn invite(&self, r: &Value) -> Result<Value> {
         let d = enrollment(r)?;
         let cn = format!("wtn-{}", id());
-        let mut profile = if r.get("scep").is_some() || r.get("challenge").is_some() {
+        let mut profile = if self.mode == auth::Mode::Existing {
             let mut input = r.clone();
             input["subject"] = json!(cn);
-            profile::generate(&input)?
+            profile::generate(&input, self.mode)?
         } else {
-            json!({})
+            ensure!(
+                r.get("scep").is_none() && r.get("challenge").is_none(),
+                "external_identity_required"
+            );
+            json!({"certificate":{"algorithm":auth::ALGORITHM,"issuer":"external",
+                "common_name":cn,"usage":"clientAuth","transport":transport::SUITE}})
         };
-        profile["certificate"] = json!({"algorithm":auth::ALGORITHM,"issuer":"external",
-            "common_name":cn,"usage":"clientAuth","transport":transport::SUITE});
         let until = d.expires.min(now()? + 600);
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM invites WHERE until<=?", [now()? as i64])?;
@@ -259,6 +298,33 @@ pub fn state(
     }
     result["revision"] = json!(d.revision);
     Ok(result)
+}
+
+#[test]
+fn state_cannot_change_version_by_renaming() -> Result<()> {
+    for (from, to) in [
+        (auth::Mode::Existing, auth::Mode::Native),
+        (auth::Mode::Native, auth::Mode::Existing),
+    ] {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let open = |mode| {
+            let mut config = json!({"organization":"org","department":"eng"});
+            if mode == auth::Mode::Native {
+                config["version"] = json!(auth::DOMAIN);
+            }
+            Store::open_database(dir.path(), &config)
+        };
+        drop(open(from)?);
+        assert!(open(to).is_err());
+        let old = dir.path().join(from.database());
+        let new = dir.path().join(to.database());
+        fs::rename(&old, &new)?;
+        assert!(open(to).is_err());
+        fs::rename(new, old)?;
+        drop(open(from)?);
+    }
+    Ok(())
 }
 
 #[test]
