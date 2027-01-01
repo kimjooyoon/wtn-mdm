@@ -36,7 +36,8 @@ pub fn generate(r: &Value) -> Result<Value> {
     });
     let profile = plist!({"PayloadType":"Configuration","PayloadScope":"System","PayloadIdentifier":"io.wtn.enrollment","PayloadVersion":1,"PayloadUUID":id(),"PayloadDisplayName":"WTN MDM","PayloadContent":[identity,mdm]});
     Ok(
-        json!({"mobileconfig":xml(&profile)?,"signed":false,"sensitive":true,"_links":{"next":{"op":"enroll","topic":topic,"origin":origin,"required":["pin","udid","expires"]}}}),
+        json!({"mobileconfig":xml(&profile)?,"signed":false,"sensitive":true,
+            "offline_only":true,"compatible_with_serve":false,"identity":"RSA-2048"}),
     )
 }
 #[test]

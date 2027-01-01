@@ -23,11 +23,14 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "http2", "rustls"] }
 aws-lc-rs={version="1.20",default-features=false,features=["aws-lc-sys"]}
 x509-parser = "0.18.1"
+webpki={package="rustls-webpki",version="0.103.17",default-features=false,features=["aws-lc-rs","std"]}
 
 [profile.release]
 overflow-checks=true
 
 [dev-dependencies]
+base64="0.23"
+rcgen={version="0.14.12",default-features=false,features=["crypto","aws_lc_rs"]}
 h2="0.4"
 http="1"
 tokio={version="1",features=["rt","net","time"]}

@@ -12,10 +12,7 @@ fn recheck(
     until: u64,
     clock: impl FnOnce() -> Result<u64>,
 ) -> Result<u64> {
-    ensure!(
-        fs::read(root.join("access.json"))? == snapshot,
-        "access.json: changed"
-    );
+    ensure!(read_policy(root)? == snapshot, "access.json: changed");
     let t = clock()?;
     ensure!(
         until > t && until - t <= 60,
@@ -68,7 +65,7 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
         .context("payload: string required")?;
     let r: Value = input::parse(raw.as_bytes())?;
     let actor = field(&r, "agent")?;
-    let snapshot = read_file(root, "access.json")?;
+    let snapshot = read_policy(root)?;
     let temporary;
     let (snapshot, cfg) = match &session.policy {
         Some(pair) if pair.0 == snapshot => pair,
@@ -85,6 +82,7 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
     };
     let policy = &cfg["agents"][actor];
     ensure!(policy.is_object(), "agent: not in access.json agents");
+    pq::ready(cfg, now()?)?;
     pq::verify(policy, envelope, &r, raw)?;
     let op = field(&r, "op")?;
     let nonce = field(&r, "nonce")?;
@@ -172,9 +170,21 @@ fn dispatch_one(root: &Path, envelope: &Value, session: &mut Session) -> Result<
     Ok(reply)
 }
 
-fn read_file(root: &Path, name: &str) -> Result<Vec<u8>> {
-    let path = root.join(name);
+pub fn read_policy(root: &Path) -> Result<Vec<u8>> {
+    let path = root.join("access.json");
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.is_file() && meta.permissions().mode() & 0o022 == 0,
+        "unsafe_access_policy"
+    );
     fs::read(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+pub fn ready_store(root: &Path) -> Result<Store> {
+    let snapshot = read_policy(root)?;
+    let policy = input::parse(&snapshot)?;
+    pq::ready(&policy, now()?)?;
+    Store::open_agent(root, &snapshot, &policy)
 }
 
 pub const BATCH: u8 = 64;

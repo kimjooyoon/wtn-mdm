@@ -85,6 +85,8 @@ struct Device {
     revision: u64,
     last_push: u64,
     posture_until: u64,
+    #[serde(default)]
+    posture_transport: Option<String>,
 }
 fn enrollment(r: &Value) -> Result<Device> {
     let topic = field(r, "topic")?;
@@ -115,6 +117,7 @@ fn enrollment(r: &Value) -> Result<Device> {
         revision: 1,
         last_push: 0,
         posture_until: 0,
+        posture_transport: None,
     })
 }
 fn command(d: &Device, r: &Value) -> Result<Job> {
@@ -206,6 +209,7 @@ impl Device {
     fn close(&mut self) {
         self.phase = "revoked".into();
         self.posture_until = 0;
+        self.posture_transport = None;
         self.token.clear();
         self.magic.clear();
         self.queue.clear();
@@ -272,6 +276,7 @@ impl Device {
                 } else {
                     0
                 };
+                self.posture_transport = (self.posture_until > 0).then(|| transport::SUITE.into());
             }
             let mut result =
                 json!({"uuid":uuid,"request":j.request,"status":status,"key":j.key,"at":now()?});
@@ -299,6 +304,7 @@ impl Device {
             let job = self.queue.remove(0);
             if job.request == "SecurityInfo" {
                 self.posture_until = 0;
+                self.posture_transport = None;
             }
             self.results.push(json!({"uuid":job.uuid,"request":job.request,"key":job.key,"status":"RetryExhausted","at":now()?}));
             if self.results.len() > 64 {
@@ -322,7 +328,7 @@ fn device(
     ensure!(bytes.len() <= MAX, "oversized");
     let body = Plist::from_reader(std::io::Cursor::new(bytes))?;
     let p = body.as_dictionary().context("plist expected")?;
-    let mut store = Store::open(root)?;
+    let mut store = auth::ready_store(root)?;
     store.operation = if check { "checkin" } else { "receipt" }.into();
     if check
         && let Some(cn) = cn
@@ -479,7 +485,35 @@ fn agent(root: &Store, r: &Value) -> Result<Value> {
     )
 }
 fn discover() -> Value {
-    json!({"auth":{"domain":auth::DOMAIN,"algorithm":auth::ALGORITHM,"public_key_bytes":auth::KEY,"signature_bytes":auth::SIGNATURE,"hex_case":"lower","fallback":false,"sign":"payload UTF-8","envelope":["payload","signature"],"hex":true,"fields":["domain","algorithm","agent","organization","department","nonce","until","op"],"ttl":60,"socket":"unix-stream-json-eof","preferred_socket":{"connection_io_seconds":auth::IO_SECONDS,"request":"u32be-length+json","max_bytes":MAX,"response":"json-line","requests_per_connection":1,"batch":{"prefix_hex":{"send_all_then_read":"fe","send_one_read_one":"ff"},"count":"u8","max_requests":auth::BATCH,"max_payload_bytes":auth::BUDGET,"frames":"u32be-length+json","replies":"ordered-json-lines","authorization":"per-frame","atomic":false,"invalid_length":"deny-and-close"}},"policy":{"file":"access.json","keys":["organization","department","agents"],"agents":{"<agent>":["algorithm","public_key","expires","operations","commands"]}}},"_links":{"audit":{"op":"audit","after":0},"invite":{"op":"invite","required":["topic","origin","scep","challenge","udid","expires"]},"fleet":{"op":"fleet","required":["pins"],"max_items":fleet::LIMIT,"row_order":"pins","atomic":"device"},"profile":{"op":"profile","required":["topic","origin","scep","challenge"]},"enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},"observe":{"op":"observe","required":["pin"]},"queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},"push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},"max_attempts":5,"max_queue":32})
+    let socket = json!({
+        "connection_io_seconds":auth::IO_SECONDS,"request":"u32be-length+json","max_bytes":MAX,
+        "response":"json-line","requests_per_connection":1,
+        "batch":{"prefix_hex":{"send_all_then_read":"fe","send_one_read_one":"ff"},
+            "count":"u8","max_requests":auth::BATCH,"max_payload_bytes":auth::BUDGET,
+            "frames":"u32be-length+json","replies":"ordered-json-lines","authorization":"per-frame",
+            "atomic":false,"invalid_length":"deny-and-close"}
+    });
+    json!({
+        "auth":{"domain":auth::DOMAIN,"algorithm":auth::ALGORITHM,"public_key_bytes":auth::KEY,
+            "signature_bytes":auth::SIGNATURE,"hex_case":"lower","fallback":false,
+            "existing":{"domain":"wtn-mdm/v2","algorithm":"ML-DSA-65","public_key_bytes":1952,"signature_bytes":3309},
+            "sign":"payload UTF-8","envelope":["payload","signature"],"hex":true,
+            "fields":["domain","algorithm","agent","organization","department","nonce","until","op"],
+            "ttl":60,"socket":"unix-stream-json-eof","preferred_socket":socket,
+            "policy":{"file":"access.json","keys":["organization","department","agents"],
+                "agents":{"<agent>":["domain","algorithm","public_key","expires","operations","commands"]}}},
+        "device":{"transport":transport::SUITE,"kx":transport::KX,"roots":"ca.pem",
+            "enrollment":"external","fallback":false,"apple_rsa_scep":false},
+        "_links":{"audit":{"op":"audit","after":0},
+            "invite":{"op":"invite","required":["topic","origin","udid","expires"]},
+            "fleet":{"op":"fleet","required":["pins"],"max_items":fleet::LIMIT,"row_order":"pins","atomic":"device"},
+            "profile":{"op":"profile","required":["topic","origin","scep","challenge"],"offline_only":true},
+            "enroll":{"op":"enroll","required":["pin","udid","topic","origin","expires"]},
+            "observe":{"op":"observe","required":["pin"]},
+            "queue":{"op":"queue","request":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"]},
+            "push":{"op":"push"},"rotate":{"op":"rotate","required":["pin","next_pin","expires"]},"revoke":{"op":"revoke"}},
+        "max_attempts":5,"max_queue":32
+    })
 }
 fn run() -> Result<Value> {
     let args: Vec<String> = env::args().skip(1).collect();

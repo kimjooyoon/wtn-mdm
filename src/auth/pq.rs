@@ -1,41 +1,100 @@
 use super::*;
-use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_87, ParsedPublicKey};
 
-pub const DOMAIN: &str = "wtn-mdm/v2";
-pub const ALGORITHM: &str = "ML-DSA-65";
-pub const KEY: usize = 1952;
-pub const SIGNATURE: usize = 3309;
+pub const DOMAIN: &str = "wtn-mdm/v3";
+pub const ALGORITHM: &str = "ML-DSA-87";
+pub const KEY: usize = 2592;
+pub const SIGNATURE: usize = 4627;
+const V2: &str = "wtn-mdm/v2";
+const OLD: &str = "ML-DSA-65";
 
-fn decode<const N: usize>(name: &str, value: &Value) -> Result<[u8; N]> {
+fn decode(name: &str, value: &Value, len: usize) -> Result<Vec<u8>> {
     let s = value.as_str().context(name.to_owned())?;
     ensure!(
-        s.len() == 2 * N
+        s.len() == 2 * len
             && s.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
         "{name}: {} lowercase hex chars required",
-        N * 2
+        len * 2
     );
-    let mut out = [0; N];
+    let mut out = vec![0; len];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)?;
     }
     Ok(out)
 }
 
+fn authority(policy: &Value) -> Result<(ParsedPublicKey, &'static str, usize)> {
+    let (algorithm, domain, len, sig) = match policy["algorithm"].as_str() {
+        Some(ALGORITHM) if policy["domain"] == DOMAIN => (&ML_DSA_87, DOMAIN, KEY, SIGNATURE),
+        Some(OLD) if policy.get("domain").is_none_or(|v| v == V2) => (&ML_DSA_65, V2, 1952, 3309),
+        _ => bail!("pqc_activation_required"),
+    };
+    let key = decode("public_key", &policy["public_key"], len)?;
+    ensure!(key.iter().any(|&b| b != 0), "public_key: zero");
+    Ok((
+        ParsedPublicKey::new(algorithm, key).map_err(|_| anyhow::anyhow!("invalid_agent_key"))?,
+        domain,
+        sig,
+    ))
+}
+
+pub(super) fn ready(cfg: &Value, t: u64) -> Result<()> {
+    let agents = cfg["agents"]
+        .as_object()
+        .context("pqc_activation_required")?;
+    let mut active = false;
+    for (name, policy) in agents {
+        ensure!((1..=512).contains(&name.len()), "invalid_agent_name");
+        authority(policy)?;
+        let expires = policy["expires"].as_u64().context("missing_agent_expiry")?;
+        let ops = policy["operations"]
+            .as_array()
+            .context("missing_agent_operations")?;
+        let commands = policy["commands"]
+            .as_array()
+            .context("missing_agent_commands")?;
+        ensure!(
+            ops.iter().chain(commands).all(Value::is_string),
+            "invalid_agent_permissions"
+        );
+        active |= expires > t
+            && ops.iter().any(|op| match op.as_str() {
+                Some("queue") => commands.iter().any(|c| {
+                    matches!(
+                        c.as_str(),
+                        Some(
+                            "DeviceInformation"
+                                | "SecurityInfo"
+                                | "InstallProfile"
+                                | "RemoveProfile"
+                                | "InstallApplication"
+                        )
+                    )
+                }),
+                Some("refresh_posture") => commands.iter().any(|c| c == "SecurityInfo"),
+                Some(
+                    "enroll" | "invite" | "observe" | "push" | "audit" | "rotate" | "revoke"
+                    | "fleet" | "profile",
+                ) => true,
+                _ => false,
+            });
+    }
+    ensure!(active, "pqc_activation_required");
+    Ok(())
+}
+
 pub(super) fn verify(policy: &Value, envelope: &Value, r: &Value, raw: &str) -> Result<()> {
-    ensure!(policy["algorithm"] == ALGORITHM, "pqc_activation_required");
+    let (key, domain, sig) = authority(policy)?;
     ensure!(
-        r["domain"] == DOMAIN && r["algorithm"] == ALGORITHM,
+        r["domain"] == domain && r["algorithm"] == policy["algorithm"],
         "request: suite"
     );
     ensure!(
         envelope.as_object().is_some_and(|o| o.len() == 2),
         "envelope: payload and signature only"
     );
-    let key = decode::<KEY>("public_key", &policy["public_key"])?;
-    ensure!(key.iter().any(|&b| b != 0), "public_key: zero");
-    let signature = decode::<SIGNATURE>("signature", &envelope["signature"])?;
-    UnparsedPublicKey::new(&ML_DSA_65, key)
-        .verify(raw.as_bytes(), &signature)
+    let signature = decode("signature", &envelope["signature"], sig)?;
+    key.verify_sig(raw.as_bytes(), &signature)
         .map_err(|_| anyhow::anyhow!("signature: verification failed"))
 }

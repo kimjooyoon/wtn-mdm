@@ -1,4 +1,5 @@
 use super::*;
+mod tls;
 use rustls::{
     RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -9,22 +10,24 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+pub use tls::{KX, SUITE};
 
-fn client(root: &Path) -> Result<reqwest::blocking::ClientBuilder> {
-    let key = root.join("apns.key");
-    ensure!(
-        fs::symlink_metadata(&key)?.permissions().mode() & 0o077 == 0,
-        "apns.key: mode&077=0 required"
-    );
-    let mut pem = fs::read(root.join("apns.pem"))?;
-    pem.push(b'\n');
-    pem.extend(fs::read(key)?);
-    Ok(reqwest::blocking::Client::builder()
-        .identity(reqwest::Identity::from_pem(&pem)?)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .http2_prior_knowledge()
-        .timeout(Duration::from_secs(10)))
+fn client(root: &Path) -> Result<Option<reqwest::blocking::Client>> {
+    if ["apns-ca.pem", "apns.pem", "apns.key"].iter().all(|name| {
+        fs::symlink_metadata(root.join(name))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        return Ok(None);
+    }
+    Ok(Some(
+        reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(tls::push(root)?)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(10))
+            .build()?,
+    ))
 }
 fn dispatch(store: &Store, mut send: impl FnMut(&Device) -> bool) -> Result<bool> {
     use rusqlite::{OptionalExtension, params};
@@ -67,18 +70,13 @@ fn notify(http: &reqwest::blocking::Client, endpoint: &str, d: &Device) -> bool 
         .send()
         .is_ok_and(|r| r.status() == 200 && r.version() == reqwest::Version::HTTP_2)
 }
-fn worker(root: &Path) -> Result<()> {
-    let mut store = Store::open(root)?;
+fn worker(root: &Path, http: &reqwest::blocking::Client) -> Result<()> {
+    let mut store = auth::ready_store(root)?;
     store.actor = "apns".into();
     store.operation = "push".into();
-    let mut pool = None;
     loop {
         let work = dispatch(&store, |d| {
-            if pool.is_none() {
-                pool = client(root).and_then(|builder| Ok(builder.build()?)).ok();
-            }
-            let Some(http) = &pool else { return false };
-            notify(http, "https://api.push.apple.com", d)
+            auth::ready_store(root).is_ok() && notify(http, "https://api.push.apple.com", d)
         })?;
         if !work {
             std::thread::sleep(Duration::from_secs(1));
@@ -154,48 +152,30 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
         "{}: mode&077=0 required",
         root.display()
     );
-    let pem = |name: &str| -> Result<Vec<CertificateDer<'static>>> {
-        CertificateDer::pem_file_iter(root.join(name))
-            .and_then(Iterator::collect)
-            .map_err(|e| anyhow::anyhow!("{name}: {e}"))
-    };
-    let mut trust = RootCertStore::empty();
-    for cert in pem("ca.pem")? {
-        trust.add(cert).context("ca.pem: invalid trust anchor")?;
-    }
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(trust),
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-    )
-    .build()?;
-    let certs = pem("server.pem")?;
-    let key = PrivateKeyDer::from_pem_file(root.join("server.key"))
-        .map_err(|e| anyhow::anyhow!("server.key: {e}"))?;
-    let mut tls = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_client_cert_verifier(verifier)
-    .with_single_cert(certs, key)?;
-    tls.send_tls13_tickets = 0;
-    let config = Arc::new(tls);
-    Store::open(root)?;
+    let (config, until) = tls::server(root)?;
+    let http = client(root)?;
+    let push_configured = http.is_some();
+    auth::ready_store(root)?;
     let listener = TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("BIND {addr}: {e}"))?;
     if let Some(path) = socket {
         auth::listen(root, path)?;
     }
-    let base = root.to_path_buf();
-    std::thread::spawn(move || {
-        loop {
-            if worker(&base).is_err() {
-                eprintln!(r#"{{"error":"push_worker_unavailable"}}"#);
+    if let Some(http) = http {
+        let base = root.to_path_buf();
+        std::thread::spawn(move || {
+            loop {
+                if worker(&base, &http).is_err() {
+                    eprintln!(r#"{{"error":"push_worker_unavailable"}}"#);
+                }
+                std::thread::sleep(Duration::from_secs(5));
             }
-            std::thread::sleep(Duration::from_secs(5));
-        }
-    });
+        });
+    }
     println!(
         "{}",
-        json!({"state":"listening","address":listener.local_addr()?})
+        json!({"state":"listening","address":listener.local_addr()?,
+            "transport":SUITE,"agent_policy":"validated","expires":until,
+            "apns_configured":push_configured})
     );
     std::io::stdout().flush()?;
     let root = Arc::new(root.to_owned());
@@ -208,7 +188,10 @@ pub fn serve(root: &Path, addr: &str, socket: Option<&Path>) -> Result<Value> {
         let mut guest = door.enter(&tcp, peer.ip());
         std::thread::spawn(move || {
             let tcp = io_budget::Budget::new(tcp, 8);
-            if connection.complete_io(&mut &tcp).is_err() || !guest.admit() {
+            if connection.complete_io(&mut &tcp).is_err()
+                || !now().is_ok_and(|t| t < until)
+                || !guest.admit()
+            {
                 return;
             }
             let mut stream = StreamOwned::new(connection, &tcp);
@@ -325,6 +308,14 @@ async fn apns(listener: tokio::net::TcpListener, config: Arc<ServerConfig>) -> R
         .await?;
     drop(listener);
     ensure!(tls.get_ref().1.alpn_protocol() == Some(b"h2"), "alpn");
+    ensure!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name())
+            == Some(rustls::NamedGroup::secp384r1MLKEM1024),
+        "expected_hybrid_exchange"
+    );
     ensure!(tls.get_ref().1.peer_certificates().is_some(), "client cert");
     let mut connection = h2::server::handshake(tls).await?;
     let mut streams = Vec::new();
@@ -368,7 +359,9 @@ fn pooled_h2() -> Result<()> {
     for cert in pem("ca.pem")? {
         trust.add(cert)?;
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
+    crypto.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024];
+    let provider = Arc::new(crypto);
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(trust), provider.clone()).build()?;
     let mut tls = ServerConfig::builder_with_provider(provider)
@@ -391,8 +384,9 @@ fn pooled_h2() -> Result<()> {
                 tokio::time::timeout(Duration::from_secs(20), apns(listener, Arc::new(tls))).await?
             })
     });
-    let ca = reqwest::Certificate::from_pem(&fs::read(root.join("ca.pem"))?)?;
-    let http = client(root)?.tls_certs_only([ca]).build()?;
+    assert!(client(root).is_err());
+    fs::copy(root.join("ca.pem"), root.join("apns-ca.pem"))?;
+    let http = client(root)?.context("expected_test_client")?;
     let mut d = enrollment(
         &json!({"topic":"com.apple.mgmt.test","udid":"mac","origin":"https://pkg.test","expires":now()?+900}),
     )?;

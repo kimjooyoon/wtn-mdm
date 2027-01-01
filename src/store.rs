@@ -31,6 +31,7 @@ impl Store {
         );
         Self::check_scope(&self.db, &self.org, &self.department)
     }
+    #[cfg(test)]
     pub fn open(root: &Path) -> Result<Self> {
         Self::private(root)?;
         let cfg: Value = input::parse(&fs::read(root.join("access.json"))?)?;
@@ -38,10 +39,7 @@ impl Store {
     }
     pub fn open_agent(root: &Path, snapshot: &[u8], cfg: &Value) -> Result<Self> {
         Self::private(root)?;
-        ensure!(
-            fs::read(root.join("access.json"))? == snapshot,
-            "access.json: changed"
-        );
+        ensure!(auth::read_policy(root)? == snapshot, "access.json: changed");
         Self::open_database(root, cfg)
     }
     fn open_database(root: &Path, cfg: &Value) -> Result<Self> {
@@ -190,9 +188,15 @@ impl Store {
     pub fn invite(&self, r: &Value) -> Result<Value> {
         let d = enrollment(r)?;
         let cn = format!("wtn-{}", id());
-        let mut input = r.clone();
-        input["subject"] = json!(cn);
-        let mut profile = profile::generate(&input)?;
+        let mut profile = if r.get("scep").is_some() || r.get("challenge").is_some() {
+            let mut input = r.clone();
+            input["subject"] = json!(cn);
+            profile::generate(&input)?
+        } else {
+            json!({})
+        };
+        profile["certificate"] = json!({"algorithm":auth::ALGORITHM,"issuer":"external",
+            "common_name":cn,"usage":"clientAuth","transport":transport::SUITE});
         let until = d.expires.min(now()? + 600);
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM invites WHERE until<=?", [now()? as i64])?;

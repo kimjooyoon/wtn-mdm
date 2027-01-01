@@ -1,7 +1,10 @@
 //! The built binary over its CLI, agent socket and device mTLS, with temporary keys on loopback.
-use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+use rcgen::{CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, PKCS_ML_DSA_87};
 #[path = "roundtrip/pq.rs"]
 mod pq;
+#[path = "roundtrip/vpn.rs"]
+mod vpn;
 use plist::{Value as Plist, plist};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -66,6 +69,7 @@ impl Drop for Server {
 struct Fx {
     root: tempfile::TempDir,
     dir: PathBuf,
+    ca: CertifiedIssuer<'static, rcgen::KeyPair>,
     key: PqdsaKeyPair,
     port: u16,
 }
@@ -76,22 +80,27 @@ impl Fx {
         let dir = root.path().join("mdm");
         fs::create_dir(&dir).unwrap();
         chmod(&dir, 0o700);
-        let seed = [
-            uuid::Uuid::new_v4().into_bytes(),
-            uuid::Uuid::new_v4().into_bytes(),
-        ]
-        .concat();
+        let mut issuer = CertificateParams::new(vec![]).unwrap();
+        issuer.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        issuer.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        issuer
+            .distinguished_name
+            .push(DnType::CommonName, "fixture");
         let fx = Fx {
             root,
             dir,
-            key: PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap(),
+            ca: CertifiedIssuer::self_signed(
+                issuer,
+                rcgen::KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap(),
+            )
+            .unwrap(),
+            key: PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap(),
             port: 0,
         };
-        fx.openssl("req -x509 -newkey rsa:2048 -nodes -subj /CN=root -keyout ca.key -out ca.pem -days 1 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash");
+        fx.pem("ca.pem", "CERTIFICATE", fx.ca.der());
         for name in leaves {
             fx.leaf(name, name);
         }
-        fx.openssl("verify -x509_strict -CAfile ca.pem server.pem");
         fx
     }
     fn serve(&mut self) -> Server {
@@ -104,6 +113,8 @@ impl Fx {
                 .unwrap(),
         );
         let ready = line(&mut BufReader::new(server.0.stdout.take().unwrap())).unwrap();
+        assert_eq!(ready["transport"], "TLS1.3/secp384r1MLKEM1024/ML-DSA-87");
+        assert_eq!(ready["apns_configured"], false);
         self.port = ready["address"]
             .as_str()
             .unwrap()
@@ -114,34 +125,32 @@ impl Fx {
             .unwrap();
         server
     }
-    fn openssl(&self, args: &str) {
-        let out = Command::new("openssl")
-            .args(args.split(' '))
-            .current_dir(&self.dir)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "openssl {args}");
+    fn pem(&self, name: &str, label: &str, data: &[u8]) {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut body = format!("-----BEGIN {label}-----\n");
+        for line in STANDARD.encode(data).as_bytes().chunks(64) {
+            body.push_str(std::str::from_utf8(line).unwrap());
+            body.push('\n');
+        }
+        body.push_str(&format!("-----END {label}-----\n"));
+        let path = self.dir.join(name);
+        fs::write(&path, body).unwrap();
+        chmod(&path, 0o600);
     }
     /// A CA-signed leaf; `name.key`, `name.pem`.
     fn leaf(&self, name: &str, cn: &str) {
-        let usage = if name == "server" {
-            "serverAuth"
+        let mut params =
+            CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.extended_key_usages = vec![if name == "server" {
+            ExtendedKeyUsagePurpose::ServerAuth
         } else {
-            "clientAuth"
-        };
-        fs::write(
-            self.dir.join("ext"),
-            format!(
-                "authorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\nbasicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage={usage}\n"
-            ),
-        )
-        .unwrap();
-        self.openssl(&format!(
-            "req -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={cn}"
-        ));
-        self.openssl(&format!(
-            "x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out {name}.pem -days 1 -extfile ext"
-        ));
+            ExtendedKeyUsagePurpose::ClientAuth
+        }];
+        let key = rcgen::KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+        let cert = params.signed_by(&key, &self.ca).unwrap();
+        self.pem(&format!("{name}.key"), "PRIVATE KEY", &key.serialize_der());
+        self.pem(&format!("{name}.pem"), "CERTIFICATE", cert.der());
     }
     fn read(&self, name: &str) -> Vec<u8> {
         fs::read(self.dir.join(name)).unwrap()
@@ -161,7 +170,7 @@ impl Fx {
         rusqlite::Connection::open(self.dir.join("mdm.db")).unwrap()
     }
     fn sign_raw(&self, payload: String) -> Value {
-        let mut bytes = [0; 3309];
+        let mut bytes = [0; 4627];
         assert_eq!(
             self.key.sign(payload.as_bytes(), &mut bytes).unwrap(),
             bytes.len()
@@ -170,7 +179,7 @@ impl Fx {
         json!({"payload":payload,"signature":signature})
     }
     fn sign(&self, request: Value) -> Value {
-        let base = json!({"agent":"test","domain":"wtn-mdm/v2","algorithm":"ML-DSA-65","organization":"mdm.org","department":"eng",
+        let base = json!({"agent":"test","domain":"wtn-mdm/v3","algorithm":"ML-DSA-87","organization":"mdm.org","department":"eng",
             "nonce":uuid::Uuid::new_v4().simple().to_string(),"until":now()+60});
         self.sign_raw(merge(base, request).to_string())
     }
@@ -227,11 +236,13 @@ impl Fx {
     fn send(&self, check: bool, ok: bool, client: &str, fields: Plist) -> Option<Plist> {
         let mut body = plist!({"UDID":"mac"}).into_dictionary().unwrap();
         body.extend(fields.into_dictionary().unwrap());
-        let mut pem = self.read(&format!("{client}.pem"));
-        pem.extend(self.read(&format!("{client}.key")));
+        let tls = pq::client(
+            self,
+            client,
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+        );
         let http = reqwest::blocking::Client::builder()
-            .identity(reqwest::Identity::from_pem(&pem).unwrap())
-            .tls_certs_only([reqwest::Certificate::from_pem(&self.read("ca.pem")).unwrap()])
+            .tls_backend_preconfigured(tls)
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()
@@ -273,11 +284,7 @@ fn update(token: &str, magic: &str) -> Plist {
 #[test]
 fn strangers_do_not_keep_devices_out() {
     let mut fx = Fx::new(&["server", "device"]);
-    fs::write(
-        fx.access(),
-        r#"{"organization":"mdm.org","department":"eng","agents":{}}"#,
-    )
-    .unwrap();
+    fs::write(fx.access(), pq::policy(&fx).to_string()).unwrap();
     let _server = fx.serve();
     let address = ("127.0.0.1", fx.port);
     let come = |says: &[u8]| {
@@ -320,10 +327,7 @@ fn strangers_do_not_keep_devices_out() {
 fn roundtrip() {
     let mut fx = Fx::new(&["server", "device", "unknown", "renewed"]);
     let mut pin = fx.pin("device");
-    let public = {
-        use aws_lc_rs::signature::KeyPair;
-        hex(fx.key.public_key().as_ref())
-    };
+    let public = hex(fx.key.public_key().as_ref());
     let ops = [
         "observe",
         "enroll",
@@ -337,7 +341,7 @@ fn roundtrip() {
         "invite",
         "profile",
     ];
-    let perms = json!({"public_key":public,"algorithm":"ML-DSA-65","operations":ops,
+    let perms = json!({"public_key":public,"domain":"wtn-mdm/v3","algorithm":"ML-DSA-87","operations":ops,
         "commands":["DeviceInformation","SecurityInfo","InstallProfile","RemoveProfile","InstallApplication"],"expires":now()+600});
     let config = json!({"organization":"mdm.org","department":"eng","agents":{"test":perms}});
     fs::write(fx.access(), config.to_string()).unwrap();
@@ -422,8 +426,8 @@ fn roundtrip() {
     // Agent socket: discovery, one request per connection, concurrency, batches.
     let discover = json!({"op":"discover"});
     let auth = fx.exchange(discover.to_string().as_bytes(), true)["auth"].clone();
-    assert_eq!(auth["algorithm"], "ML-DSA-65");
-    assert_eq!(auth["domain"], "wtn-mdm/v2");
+    assert_eq!(auth["algorithm"], "ML-DSA-87");
+    assert_eq!(auth["domain"], "wtn-mdm/v3");
     assert_eq!(auth["fallback"], false);
     assert_eq!(auth["preferred_socket"]["connection_io_seconds"], 5);
     assert_eq!(auth["preferred_socket"]["max_bytes"], 1048576);
@@ -629,51 +633,16 @@ fn roundtrip() {
     assert_eq!(observe(&fx, &pin)["results"].as_array().unwrap().len(), 5);
     assert!(observe(&fx, &pin)["posture_until"].as_u64().unwrap() > now());
 
-    // Optional: an external admission checker reads this state (WTN_INTEGRATION=path).
-    let checker = std::env::var_os("WTN_INTEGRATION").map(|p| fs::canonicalize(p).unwrap());
-    let parent = fx.root.path().to_owned();
-    let who = "a".repeat(64);
-    if checker.is_some() {
-        let binding = parent.join("bindings.json");
-        fs::write(&binding, json!({"organization":"mdm.org","devices":{who.clone():{"device_id":pin,"user_id":"agent","department":"eng"}}}).to_string()).unwrap();
-        chmod(&binding, 0o600);
-    }
-    let probe = |allow: bool| {
-        let Some(checker) = &checker else { return };
-        let t = now();
-        let desired = json!({"organization":"mdm.org","revision":1,"issued_at":t,"expires_at":t+60,"reason":"test","attempt_limit":2,
-            "grants":[{"device":who,"department":"eng","local":"10.0.0.2","remote":"10.0.0.1","endpoint":"192.0.2.1:443","peer_sha256":"b".repeat(64),"tcp":[443],"udp":[]}]});
-        let mut child = Command::new(checker)
-            .arg("control")
-            .arg(&parent)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = json!({"op":"plan","desired":desired}).to_string();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(!allow)),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    probe(true);
+    let vpn = vpn::Controller::enroll(&fx, &pin);
     fx.send(
         true,
         true,
         "device",
         plist!({"MessageType":"CheckOut","Topic":TOPIC}),
     );
-    probe(false);
+    if let Some(controller) = vpn {
+        controller.recover();
+    }
     fx.send(false, false, "device", idle());
     enroll(&fx, &pin, false);
     let gone = observe(&fx, &pin);
@@ -757,14 +726,29 @@ fn roundtrip() {
     assert!(current["_links"].get("refresh").is_none());
 
     // Invitation: only the invited UDID, once, with the invited subject.
-    let invite = fx.agent(&pin, json!({"op":"invite","topic":TOPIC,"origin":"https://pkg.example.org","scep":"https://ca.example.org/scep","challenge":"fixture","udid":"mac2","expires":now()+600}), true);
+    let profile = fx.agent(
+        &pin,
+        json!({"op":"profile","topic":TOPIC,"origin":"https://pkg.example.org",
+        "scep":"https://ca.example.org/scep","challenge":"fixture","subject":"offline"}),
+        true,
+    );
+    assert_eq!(profile["compatible_with_serve"], false);
+    let invite = fx.agent(
+        &pin,
+        json!({"op":"invite","topic":TOPIC,"origin":"https://pkg.example.org",
+        "udid":"mac2","expires":now()+600}),
+        true,
+    );
+    assert_eq!(invite["certificate"]["algorithm"], "ML-DSA-87");
+    assert!(invite.get("mobileconfig").is_none());
     let cn = invite["subject"].as_str().unwrap();
+    assert_eq!(invite["certificate"]["common_name"], cn);
     let config =
-        Plist::from_reader_xml(invite["mobileconfig"].as_str().unwrap().as_bytes()).unwrap();
+        Plist::from_reader_xml(profile["mobileconfig"].as_str().unwrap().as_bytes()).unwrap();
     let identity = &entry(&config, "PayloadContent").as_array().unwrap()[0];
     assert_eq!(
         entry(entry(identity, "PayloadContent"), "Subject"),
-        &plist!([[["CN", cn]]])
+        &plist!([[["CN", "offline"]]])
     );
     for name in ["auto", "duplicate"] {
         fx.leaf(name, cn);
